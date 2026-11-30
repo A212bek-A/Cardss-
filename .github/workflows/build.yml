@@ -1,0 +1,1181 @@
+name: Build APK
+
+on:
+  push:
+    branches: [main, master]
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+
+      - uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: 17
+
+      - name: Install ImageMagick
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y imagemagick
+
+      - name: Prepare files
+        run: |
+          mkdir -p www
+          [ -f index.html ] && cp index.html www/index.html || true
+          ls -R www
+          ls icon-*.png
+
+      - name: Install dependencies
+        run: |
+          npm install
+          MAJOR=$(node -p "require('@capacitor/core/package.json').version.split('.')[0]")
+          npm install @capacitor/app@$MAJOR || true
+
+      - name: Add Android platform
+        run: npx cap add android
+
+      - name: Set app version (each build is newer than the previous one)
+        run: |
+          G=android/app/build.gradle
+          VN=$(node -p "require('./package.json').version")
+          sed -i "s/versionCode [0-9]\+/versionCode ${{ github.run_number }}/; s/versionName \"[^\"]*\"/versionName \"$VN.${{ github.run_number }}\"/" $G
+          grep -n "versionCode\|versionName" $G
+
+      - name: Set app icons
+        run: |
+          IM=$(command -v magick || command -v convert)
+          RES=android/app/src/main/res
+          rm -rf $RES/mipmap-anydpi-v26
+          for pair in mdpi:48 hdpi:72 xhdpi:96 xxhdpi:144 xxxhdpi:192; do
+            d=${pair%%:*}; s=${pair##*:}
+            $IM icon-violet.png -resize ${s}x${s} $RES/mipmap-$d/ic_launcher.png
+            cp $RES/mipmap-$d/ic_launcher.png $RES/mipmap-$d/ic_launcher_round.png
+            cp $RES/mipmap-$d/ic_launcher.png $RES/mipmap-$d/ic_launcher_foreground.png
+            for k in violet forest rose ocean sunset mono; do
+              $IM icon-$k.png -resize ${s}x${s} $RES/mipmap-$d/ic_$k.png
+            done
+          done
+
+      - name: Add notification permissions
+        run: |
+          MANIFEST=android/app/src/main/AndroidManifest.xml
+          sed -i 's#<application#<uses-permission android:name="android.permission.POST_NOTIFICATIONS" />\n <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED" />\n <application#' "$MANIFEST"
+          grep -n "uses-permission" "$MANIFEST"
+
+      - name: Add notification icon (white card-stack silhouette for the status bar)
+        run: |
+          mkdir -p android/app/src/main/res/drawable
+          cat > android/app/src/main/res/drawable/ic_stat_kartochki.xml <<'XML'
+          <?xml version="1.0" encoding="utf-8"?>
+          <vector xmlns:android="http://schemas.android.com/apk/res/android"
+              android:width="24dp" android:height="24dp"
+              android:viewportWidth="24" android:viewportHeight="24">
+              <path android:fillColor="#FFFFFFFF" android:fillType="evenOdd"
+                  android:pathData="M6,6 H15 A2,2 0 0 1 17,8 V20 A2,2 0 0 1 15,22 H6 A2,2 0 0 1 4,20 V8 A2,2 0 0 1 6,6 Z M7,10 H14 V11.5 H7 Z M7,13.5 H14 V15 H7 Z M7,17 H11 V18.5 H7 Z" />
+              <path android:strokeColor="#FFFFFFFF" android:strokeWidth="1.6"
+                  android:strokeLineCap="round" android:strokeLineJoin="round"
+                  android:pathData="M8.5,3.2 H17.5 A2,2 0 0 1 19.5,5.2 V16" />
+          </vector>
+          XML
+          cat android/app/src/main/res/drawable/ic_stat_kartochki.xml
+
+      - name: Add switchable app icons
+        run: |
+          python3 - <<'PY'
+          p = 'android/app/src/main/AndroidManifest.xml'
+          s = open(p, encoding='utf-8').read()
+          cat = '<category android:name="android.intent.category.LAUNCHER" />'
+          assert s.count(cat) == 1, 'LAUNCHER category not found exactly once'
+          s = s.replace(cat, '')
+          al = ''
+          for k in ['violet', 'forest', 'rose', 'ocean', 'sunset', 'mono']:
+              en = 'true' if k == 'violet' else 'false'
+              al += (
+                  '\n <activity-alias android:name=".Icon_' + k + '"'
+                  ' android:targetActivity=".MainActivity"'
+                  ' android:enabled="' + en + '" android:exported="true"'
+                  ' android:icon="@mipmap/ic_' + k + '"'
+                  ' android:roundIcon="@mipmap/ic_' + k + '"'
+                  ' android:label="@string/app_name">\n'
+                  ' <intent-filter>\n'
+                  ' <action android:name="android.intent.action.MAIN" />\n'
+                  ' <category android:name="android.intent.category.LAUNCHER" />\n'
+                  ' </intent-filter>\n'
+                  ' </activity-alias>')
+          assert s.count('</application>') == 1
+          s = s.replace('</application>', al + '\n </application>')
+          open(p, 'w', encoding='utf-8').write(s)
+          PY
+          D=android/app/src/main/java/com/kartochki/app
+          ls $D
+          cat > $D/IconPlugin.java <<'JAVA'
+          package com.kartochki.app;
+
+          import android.content.ComponentName;
+          import android.content.pm.PackageManager;
+          import com.getcapacitor.JSObject;
+          import com.getcapacitor.Plugin;
+          import com.getcapacitor.PluginCall;
+          import com.getcapacitor.PluginMethod;
+          import com.getcapacitor.annotation.CapacitorPlugin;
+
+          @CapacitorPlugin(name = "AppIcon")
+          public class IconPlugin extends Plugin {
+              private static final String[] NAMES = {"violet", "forest", "rose", "ocean", "sunset", "mono"};
+
+              @PluginMethod
+              public void setIcon(PluginCall call) {
+                  String name = call.getString("name", "violet");
+                  boolean ok = false;
+                  for (String n : NAMES) if (n.equals(name)) ok = true;
+                  if (!ok) { call.reject("unknown icon"); return; }
+                  PackageManager pm = getContext().getPackageManager();
+                  String pkg = getContext().getPackageName();
+                  ComponentName target = new ComponentName(pkg, "com.kartochki.app.Icon_" + name);
+                  pm.setComponentEnabledSetting(target, PackageManager.COMPONENT_ENABLED_STATE_ENABLED, PackageManager.DONT_KILL_APP);
+                  for (String n : NAMES) {
+                      if (n.equals(name)) continue;
+                      ComponentName other = new ComponentName(pkg, "com.kartochki.app.Icon_" + n);
+                      pm.setComponentEnabledSetting(other, PackageManager.COMPONENT_ENABLED_STATE_DISABLED, PackageManager.DONT_KILL_APP);
+                  }
+                  call.resolve(new JSObject());
+              }
+          }
+          JAVA
+          cat > $D/MainActivity.java <<'JAVA'
+          package com.kartochki.app;
+
+          import android.os.Bundle;
+          import com.getcapacitor.BridgeActivity;
+
+          public class MainActivity extends BridgeActivity {
+              @Override
+              public void onCreate(Bundle savedInstanceState) {
+                  registerPlugin(IconPlugin.class);
+                  registerPlugin(WidgetPlugin.class);
+                  registerPlugin(BackupPlugin.class);
+                  registerPlugin(BarsPlugin.class);
+                  super.onCreate(savedInstanceState);
+                  try {
+                      getWindow().setBackgroundDrawable(new android.graphics.drawable.ColorDrawable(0xFF0E1226));
+                      getWindow().setNavigationBarColor(0xFF0E1226);
+                      getWindow().setStatusBarColor(0xFF0E1226);
+                      getBridge().getWebView().setOverScrollMode(android.view.View.OVER_SCROLL_NEVER);
+                  } catch (Exception e) { }
+              }
+          }
+          JAVA
+          cat > $D/BarsPlugin.java <<'JAVA'
+          package com.kartochki.app;
+
+          import android.graphics.Color;
+          import android.graphics.drawable.ColorDrawable;
+          import android.view.Window;
+          import androidx.core.view.WindowCompat;
+          import androidx.core.view.WindowInsetsControllerCompat;
+          import com.getcapacitor.Plugin;
+          import com.getcapacitor.PluginCall;
+          import com.getcapacitor.PluginMethod;
+          import com.getcapacitor.annotation.CapacitorPlugin;
+
+          @CapacitorPlugin(name = "AppBars")
+          public class BarsPlugin extends Plugin {
+              @PluginMethod
+              public void set(PluginCall call) {
+                  final String c = call.getString("color", "#0e1226");
+                  final boolean light = call.getBoolean("light", false);
+                  getActivity().runOnUiThread(() -> {
+                      try {
+                          int col = Color.parseColor(c);
+                          Window w = getActivity().getWindow();
+                          w.setBackgroundDrawable(new ColorDrawable(col));
+                          w.setNavigationBarColor(col);
+                          w.setStatusBarColor(col);
+                          WindowInsetsControllerCompat ic = WindowCompat.getInsetsController(w, w.getDecorView());
+                          if (ic != null) {
+                              ic.setAppearanceLightNavigationBars(light);
+                              ic.setAppearanceLightStatusBars(light);
+                          }
+                          getBridge().getWebView().setOverScrollMode(android.view.View.OVER_SCROLL_NEVER);
+                      } catch (Exception e) { }
+                  });
+                  call.resolve();
+              }
+          }
+          JAVA
+          cat android/app/src/main/AndroidManifest.xml
+
+      - name: Add home screen widget
+        run: |
+          R=android/app/src/main/res
+          D=android/app/src/main/java/com/kartochki/app
+          mkdir -p $R/drawable-nodpi $R/layout $R/xml $R/drawable
+          if [ -f bananchik_widget.png ]; then cp bananchik_widget.png $R/drawable-nodpi/banana_widget.png; else cp icon-violet.png $R/drawable-nodpi/banana_widget.png; fi
+          mkdir -p $R/drawable-nodpi
+          base64 -d > $R/drawable-nodpi/banana_happy.png <<'B64'
+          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
+          B64
+          base64 -d > $R/drawable-nodpi/banana_sad1.png <<'B64'
+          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
+          B64
+          base64 -d > $R/drawable-nodpi/banana_sad2.png <<'B64'
+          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
+          B64
+          base64 -d > $R/drawable-nodpi/widget_fire.png <<'B64'
+          iVBORw0KGgoAAAANSUhEUgAAAEAAAABACAMAAACdt4HsAAAASFBMVEX/bm7/amH/olv/2If/olL/AAD/WmT/mU//YmL/lk///wD/fw7/////Kn//wnv/sT3//38AAAD/4Yr/h1b/eFr/llH/ZmL/V2dr8ysRAAAAGHRSTlMJ8/b/DwGYW2KcAQIBA/8IAgD//v7+/v1hbgJiAAACa0lEQVR42s2X25arIAyGEyB4bGfw+P5vukHRGgS0zs3+L7oqkG/lIAHB/FHwnwNqo5T9eQ4AUxT0+wfAj6kqo54DalJC/JjmMUAZCyjoOcCmQIgqn8WLHAgrlV0E2QgKB6iUokeAulFiUZErBFw64IKo6QGAwDsw2jw2DwDOgXFRNo+ZCTVucoT6SwC1toQfQroSkARXH3tLKMzvVwCbgJErRYDUJgjsR1tLuA1wmygEjFVzG1DH7F0Q6h6gVqoaY4oGER2qxj6isTK3AK4AfVTRIE6A1m6BPiGhoL0EpAJIBQHnLtZnVEQMmJoGRA4gVNNkAScHhLhwgT+SUXz98H4PfAQMZQDKVNxeSCk4ITypIGgiQz8c9e66NxvoBwht2EPJ7UUnZSc4ocwADCED9NIBJB/DdA6sc0PoQNeFLgQx8P/l2f5MKDMAjUf7xXxBHAmoUwAiQGQV8ATJKoEIRFGAje0AQNF9POgEHgHcKg5AlEeAPM5kAV7MAe/CPnkH4BxgkoepFIAcYFrFHVhd2KaQ7acjwJXxBsCWkZLvwbRJhgC5T+ncm7gtwjNg82BKv4k2CXcAvKXw3djidQjY5hpKeQ0osw0F5ml2q+ZzFdZxF0Gmobg6zItEF0is40ENTh3Jbki/MHwTPZhvxdi5UM6bC3wv+OEyfy4cCXw3puxjh6Xeg5DS9UTXV30Aur08XG0aPAGnPZFiWjOjjaHrCwbtUSDag8keTYi7/3TrkvUy4J3Az++swU7cvObZQY/YpSG9NnrVtzOl1msH0rp0z/TdXXnZMrBovTo9+OB4+ZhfL6CHX23kHKDskn/Mnf+lCD04twAAAABJRU5ErkJggg==
+          B64
+          base64 -d > $R/drawable-nodpi/preview_streak.png <<'B64'
+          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
+          B64
+          base64 -d > $R/drawable-nodpi/preview_stats.png <<'B64'
+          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
+          B64
+          base64 -d > $R/drawable-nodpi/preview_level.png <<'B64'
+          iVBORw0KGgoAAAANSUhEUgAAASwAAABjCAMAAAAW2s1KAAAAkFBMVEX////45cvg0sCqmOCbjP+W
+          juqpcECGcJRtUE1ARHI3OXEqLmMoLWAnLF8mK1wmKlskKl0lKlolKVkkKVgkKFgjKFYjJ1UjJ1Qi
+          J1QiJlMiJlIhJlEjJU4hJVAhJU8gJVEgJE4fJE0hI08fI0wfI0seI0wfI0oeI0oeIkkeIkgdIkkd
+          IUgcIEQbIEYbH0QUGEBZzjBaAAAccklEQVR42u1dDXeqvNI9hVo+BQQU0CpSpSqI/P9/984kISQh
+          WM95znruuu+6qXqopT263TPZmZkMv34Jw7Asx3H/N9hwHMsyfmnHm+m43r8wfLzB1/Ox1I5gGehH
+          CDdprPiIV7E8kgRu4kjpfS2OzWazXqfR0nXMtylWpqO8J907mH8PS+mFR2EQRvCleenyK05TvMFL
+          TeGlpeJrxZdLRp5leQ43MooCbji22x3edrs9fMEj/ENHWR7Kw/5wPByO5M5GBTc2Tie4kXGGUZN7
+          ff2+XK9w46O53prmdqvKyDFVWlmv0EHz+c/AN2EB+eiFT38VCp/8ACH7yNMBxDRFADmGmzVHEDBE
+          EAmGBbkXW/wCABFBckcUOYYwAEQyAMQRwgoxpI8ERMTxjCjCvUYQb9+pZ0nkMpxnQPkanJb0NgeU
+          hFJAUBLBmjKNso2bBEdKtAwOVUbYlotsy4vdllKNj/1eggqwQqoJbKMYAUr0zsBidAOgLhegW13f
+          PiNHcF3GU2fla2i1fE6riUcJo0DjUER3IvmQlA3ZiQxQkZHnA68AqRw5taWmObKK3KltIlgEqYNo
+          msIgYHHbpHhd0C4vl0vzHbnGS7wiYM24rxfBklk1QyzB26IHk+xPxorYn+zE8gGp7UAtCShmfxQv
+          DVanAazqfDpzZhGkCF7X29IZLNH5wVn5U14tn9jgcvl0nhL9lcAtcWZKZWe1EWwwh6/BWQk2SLEa
+          zHDPPP6OoVUeiL86yjYoYiXTCp3V5XypR4//HVlsHnzu2Qk8DK1ltOSe/TWHFSJYURDpaKUzwpQ6
+          LHluFPwVmRo5rXI+NxL7Ywa4lzx7WQ4mKGElgkWYJZpgff6+1N+XEazm0yNz4tsPDguhWkYRgciz
+          7Wjw7i/7q3kFFE9pxabBORvcsDkwo5MgZRbMgjsG1pYKCdEG94f9YIJHDVYnjZao0Qa/RSFxbdcO
+          gmU9pxX5x7ZtACiyPz4QrHlnFWgEA5sJn/Eq5s4KTTBZoxGmWqyoAUpTIVEMo2cfBMNO9OyHGVqd
+          Rs9eEahqertevtFficKLGqLzXDMQxBClpecBVEv/NzVD9LuaIZ3XDJmsGchMuBU0AzdDcejAmmiG
+          SqAV0wwXiVnXWw7UMt3nmoGMKLA/PCAW9/Sva4aXp8ERrHW6ntUMuaAZ8nnNQP06PhyEmfCpZjiP
+          DotpBoFZzbU5u+a8FfpUM6ARRmCGH+wO3AI3/9rSbVYzxM80Q6osfGQpKmiGXKsZJGYxfzXr2jlY
+          qmZQ1z5ALbBD67m6At8ONigM21vCT15B6nc0QypohvSZZlB1OxrgjGYoS6rb5zTD6RXNQIG6Nrfr
+          HcBynk+D4Ns/lAH0sr3oR4f1J5ohUbXoH2gGPsrDU+c+1Qw1gnWmDkvyV9emBbBS5ylY3nI5gYrA
+          9eFE/iuaIXpVM4zr5lRvgxu+bh41Q46aYTerGcqpaJeIdVI1Q63TDIRaEH643jfOL/eJv7JtLVYI
+          VxRFT9AKw3Em/B3NkMyC9bpm2Kua4TijGU6iZmBgaTQDBmtu7a25564eLIpWNAcVcV2K41I1QxD9
+          OA8KmmFg1lqyQo1mKATNQG2QaoatXjMcFbBEzXASNQMBS6sZkFYN+qwZsIhk8CLv48kgEyP37Tob
+          1GOlFQ2Dbn8SZ5A1Q8E1w05aOms0w/E4oxlOWs2gTIVggzcAq21uOrB8sC+qRe2Pj+doRSjlwS3B
+          bwQTzSCCtfpRM6Q/aYZsTjPsuMCSNcNUXama4aRqhprHGUZ1BVgBs9q20ZhhiH4KZ7ul5/8AFq58
+          lhGc79l+pJihwCnCPESL/GwCll4ziGCBYhA0QyFoBhwAI97VOINet89rBqrbASZ1JkQbBGJpwRo8
+          uu2PWBlvb2+GQQ8Ngx8DtYaTbA9AkafBAa8VeIK6DAArPKjDuTjDNH41+qtJ+Ipphu0uz7q+q+Ge
+          6TTDUZkJFc1wEjQDjfVpNcMNgGo4WP5ogrYoD0aoyFCOCVrj2QCPGGtnmiFIXROGVQZBbuFBEeo1
+          w/oVzTAGRqlm2OZl51jwAVpOvx0TFoJmOLyqGc6Dv5KQapBYABaYYduqYGk8uvHGETKGI4OhZUs2
+          KWsGNoKSxGO9uKARjjpQNEO8YuErgp0wDyYMsAx9Vk5cfEF816gZtmU5JF6sbqvTDAKzdBEZMYSs
+          0wwN0QxILLDDeyGBRRUofFKGDitpGCNY7PQBLdAMQiInKBlINQY43gJQUmkcrMt1QMAJVkVZpmGC
+          Foh2t05CQq84LetyHSNOaHNofrtil5NZj2uGbdZbPI1g9RlHSxNuV2yQSfdRM5wv01QY1QyAFCFW
+          c99KYHGsRrQUTg2HxhtHczidGSIRWKJ/7/DDfwuXb+Tz9/GU2ne8bg3kWjW167hFh3I0REYmdYeY
+          JV3tOW7ZrTdZAjNCkud49rpYA77ZbtAMWe0SmEhez+i2u1LQ7cc5d6XXDN9azYCuncgGYoYSWL4z
+          vntDcVgz1LKF0wm1JpohyMk7cgjBvN6CX7UgDfdmbeD91yQ7bsBx6bCPworLZN2x55ukI7/QteQf
+          +ttdklPNkDUO+qu+b/DjSI6739QMZ0EzfMsOiyyeUYriNNgSainM8r0RKwksw7a5uxoOBzsUwCLK
+          fRJCXnZoK6ZJjZGQgEb+66AerMiIa4enmspVNzxvVuTQ6ujfIFZn9bs9yAWSSS27tum25M8gs9AE
+          wZEdD9vdnGaoZjSDZkVIpCgFq9Uwy1aJRcEyPnvDtIjzMuzeNA0BLEMFa5IfDNbegIObdqOT+eVQ
+          j/NGPQ4By6DPk2PTIM9TfHoBrMxLiFQgyxwkIWGhW6OHP2y7/rg/9t1uJpFTvaoZBinaDljpwJqY
+          oQH07w3LfjPYoYmH3AwFp+VRp6UucpYDQmbnk0PDdSkQ5JH+lEyWFBqnN8ljADAaFJ8wGMHCP2A6
+          A1rMxxugHTB8tWscK6tjy6kPh+3hCNZ6qHaH6ohMq6rDoSKPDKxa0AwXVTPcWq4ZpmDhQ2hrHDwi
+          ZPf9AJZ9x0Pm4LnPIsfAqriIp3GG1KcJSqekYA1EyQnb6vXb4NMMcFVvVp0QqhDCvIlUNIXJD9EC
+          z5XF4NQMrh0OWzjFIfftpW92j75v4aGq+7bt62P/aPqm6h9inIFphotWMxAzbG9TsEgAWdQCo3RA
+          gAbv9dl/4nMGF1oCVsvUtbw0UNfOPvVNZhcEFKyyJAQj5umuc4NPAIQjdSyUYcRTsMhP37ISsOp6
+          QCPYWhS+LQSRj7VpgqdwrNq13N4x4cGyTj6UnVn+w3I8y20tq6tOP2qGW8OdlZZZvqcJ9RGQoKbr
+          ja108JBLeHmlCArKXVibQI0z1L1HiRUGErNKQqm64GCZFnXnxDzpoDgTlnEHnxmUWhnId6i+61tq
+          z30GMyChFvzyr4eDfxNWDZ1p9P4vx/oFpmw5eOA8jmNglMUZLqpmQGa1rc4MeeXHNNpniFph1PAf
+          ioTHQLPlbApn4XwFUpwh9U3iqw0Q7xQswyFFKSZ5jyZ56q2kPqvFpzbUZ3VYhkjxAekwghU6A1iU
+          aZZj/eJgHY6ZaZhwega4mAZCY8EHDMAZIMcALBO0xmGMt89qhoZrhilYLMMVssDMCBpVPwYzPHY8
+          okXPw7Siv7EWblpYCwgxCLwKh8nQKYMk+Gk2JN8kDmfTQCbGyPG30Qy3x/VosG9BvUOwMvhL8NcM
+          0CoOrEUty7VQtwBYhmUiWPD/fo6xvos+1kemQcUMHwNYQs2HByEECFV5YsTBYNMf+04AawxO2GkA
+          NpgCtYpAjPUxsGBVmDCwpjrL3Iw6a1gaEcA8ESzFwe93YIcDWm/gshArmA5Nw2taj3AKMDJ34MQ8
+          NEmzNSxCt6CriGbANM5UM1wnmgFGJ4IlFmBFpJbI5sQyGJmG5Q79jhLKDng41Y6+nIWX+gvrSwIr
+          9fA3LAjODGChgjesEtYuIMFRH8Bx7TDJYlr1Zt2RQk7DCsqOBBXADIlWt9hJlgtYQexq23mo9d8M
+          y6NYHbYP8O7d7lCDc3fgl03rYZmtZwJq7gPcvemEptVXLEev1wwN3hRadRwsXQEWs8PRClm8QQQL
+          sQq52/LQYRWpJYJFAgywMK4JVgNYve8mHQaR4xrWgB6sASHEUJJRd906y5Ou8x33qy+zfAdP7oti
+          jz/c7r/Kr6+qavsmo3V9Wd2XrhuALtgeWZyh6R747/ZQH2twYz0YW3Vq6qptq6Y+N1XbfVYzmqHR
+          awbEqtOa4VCA5chgGW/DdMhoRokFep07eZ+AFSKzJuH2kAUZKFjNaog0xAlEHZIVqQ0mARl4BsOi
+          ybqsqyzJaLkohK8Knh/EdWG2HWJ926ys23qb7caaosOOJycOdX0QE88oGapzU1PNUE8iMnrNoDJL
+          g9YIFvLJpkfW3RDDfwCWYoaFh9PhXG4iIOLc6gC6IdxOg1gcLJabgNs6k3ITOQeLZXQIs0qyGtxp
+          4gy0qJasdMYo8rgc5LE+UTPc9JpBBktX18ey9oNLhwX0h2XZd2t08DYFizv4MF1YKWFXoGI1RJAD
+          FkQIJ0HktZQfFCLuPDex45lnKZkqpnGe5AflUjWS87pqXDtqhqaZgtXNMWtJC7AGag0GaIFMsEbV
+          hVUinhdwsOwQcdpsLGsTThI5Y7wdF9ur2TqZfKPm6IX8oFD5ISZTD0+TqTx8peYHNeErrq6mzh3A
+          6h47nRlSZrEqB04tHlFmVogeC1fOHCxQDgUVpdO0M8+mEhbN19aKBQ0FK2iYFBTt5OTEYZpMJaXt
+          +lifoBnUQcJXt6lmIMzqGLOWU1qR0j5KGlEycMSIGsUoQzQ4eDsKvSD1ALBgLkfPMjnJfF3fmB8s
+          eAEWS3mNOfr9y3V9UsW2VNc30QzXQTM0elohWDpmLVnVNlqizVX7OAYjJCEZboV+GKYBEMvdBIpr
+          F7ACuTBbzZBJewEIrcgsyKPIJEtPYRLL28tn+UF9eTvTDOramUjRm6gZOuKs8PF+Z2a41JvhMmJZ
+          RAUswqsBK59bIZQ2YKgvDTS0kvcCzNigUrJNy9uLkVZq2rl8ITdRMX9VnegmHZqj12gGlqOfzoGU
+          Vffu3k7BWorltWRKHEPHPCqKWAV+EI1GCGCFzKvP7wUY8RJ9ljARshShuHGCuXcmsIaK0RmfJRd/
+          zNX1Aa00FaMNSaa2M3jdp8xaTjZ+0WWP/aFCZYN2hzEmZf1IW/uBAMHyUBmil9owiyvGoey/GXKn
+          5Z6KfDXPjBu+jqInJ3CxHRPMBGtWfVUrQQYU7bcrTeE0MkYdP7gjVipYk0JkP3KIIdpC5IYeI1gg
+          3sdnJagksOKqFKuVwzBGMOlJiW5o5Repd5AH6Ph8Ox27fduibJfTX2Sc4UbH9/mbDiAZPNAY/E0Z
+          7YP4LAIVjCmzJGJFozwfx+DQPTl5P1PXF8els/i3h/OXhvd9B2/VUqxEZi3ZFhORWN6IDU1OiME+
+          MUg6W38Vh5X1/u8P62/BdbszqCbMWsrefVL3Z8wWaumhQrBK9z+A1fvf49ZjDiyuGagNSuQx5OSr
+          NLyI+KJQoxnC2vlPgPX+t8By2nunAUvdYuLrsZqiBXJ0BbV/URpF07q+sLb+I2BZfw+sCbOWKq2W
+          S38GKwUtKGiLVivQWzhWkbp7ENz7fzWzZsxQZlbEC0rtj6kolYpwYR6M2SxpT7ZaAlr/1Q7+86Fl
+          liJGZ3nF0QJ8QijWBV+VjnIrmdT1bULr/wdWs2DJRd16sFBcRcSrxzbnYBhN9sStK8/5V4frfQpt
+          D8jIfhif+tGJWN0f+xGsWYc1D9aKYEWZxRKIqfwycS0YF1Vd1XibjkvdTIey7CBLWc14dA/96Pgf
+          bRtdMP3lv3S/68GSsPqBWBwtKtvDFMUrQgaA+Wki7QXAGEMifcpi14Z0sqoZFjUktEwPaL2tuKCh
+          NzFgehBjy6QIcjJOuNY58eXOmSx1rvSRLab5ggcqaG6doEdlsJbLWY81C5Y9LAghop5GK0yKQUAw
+          jRVQ1rN7LTeZtH+Q7ccRWllI2+JKut9ZE2+vNHV9x6oZaPNn436TsHrIzBKI9SpY9rAixMUxzSDa
+          CliTVhacRtlmWrE9lLdLDVImm5eO+ljfaew5UFWPR/aPmguF1/7xGrPkdc4MWIiVuMZZxRQsYVvq
+          s/04uboXIOehK7WVxdidQUesaroX4Ng+HGvxD1dMlteLC0MOljJ4qNh+zqwVL5VBfbVaC2DxnZaT
+          5kUSrYgZFmIri0LcEydHtGic76iUtx8rIdbHEjld8FfkigVzhcisg45ZvhastwlYoRS/Wq0xqmrn
+          0j762UROlueTvh8Fa9Cw5TtTp60sWBR5PuWFWPmLv6TX+HyIMyMDSyGWb0vVV3Nm+GFLcQaUW7Zg
+          hkMri2QFRe4wHyJSCds2URZZvoGnwRgh1geQQUI6Q4eVQfEj5OZJbG+/l9ti0dzE8YcGDXDvFn9t
+          1dS3P4DFfZY3Z4byZBhTZqWig+cbeNOk6uqkhFkJXXvdlohVAbWnG3xut9l1Xf8FNXxd3wJOeddl
+          5aMuOygGPW5ne+/MbQZAcp2Pj7+4HPUfzF/d55jl8VSg/Wy5E0VSSIaejNJB1AxJDXWdNex2soBX
+          tWU6NZTUQPlPWXpQWxZ8beDR+4JnTKfdlAFUCMXwNG6JCqrtoBn2M5pBuxegaimxFl7o+da78+Xh
+          9477voBquwCf+tn8NgPeVn8bHfzhqYN/BhaxQinabtOCB0kzIFaGuYYyKaxRc7AILUl6y6w3NdQr
+          GlieBmWfDyz+hEp2KGr/5Vm/XBeqS6H2bPvThmdpKwDLTVSdN7xRKDe1oKbL9ci7ttwHPGLhJSIJ
+          A2e8BTmm3y8G612c++FvLAZmgR3qweIyy9PPh0NQPhwjMnG6tvlkKOzhTSrHWZgBTMNQfxeayJ8k
+          6aCcbJ3AW1mYBSmQBF71NdSqrXediTWfLimhDOotR2r/dIuJmHmuHq7gct43ULRs0ePHAsB6f++B
+          NYv+q8/guy9EDs4CKLdfac9I5/guB+v2GMB6ULACZQ/9uNqx7dl4lgfxvpgmCkG/pyyBGKbJoBmo
+          wEoKgKmuaXm66RtOF4OxOd26aLH40/tFoIGa4goAw/pjqMitXNy8ZFbjVChohqOqGZhrH5JeAlgL
+          ePdt66Rnwp8+Rn65YY9E6hfO9d2P390vcpqzf3+4izRgprdwOFjfD4VZgdL4IxLzXvpIKa4DQ74r
+          NRzKcOlcyMFCsbBqTROKHQmDoKTTKpLWMTzw851DgGJg9S0B6wGFkLAdBaolTafZvqQZTvK2VAEs
+          oMx74QGNEawsBkrBf+ZQ5MCXvX9C0SSc8u65XxYQznQ/ya95vXseSLag3v0xx6xgORbzOVxGqJE/
+          W8iQcRba6zThLSAZWDFYFmIFO0rACqFN0A4YBnvjwIGZsXc0zcbCnQEeQhcTkzRgZ5wFgYNxtyXX
+          DMfj/CKH1RSd2ngxEgu91MMjwC0scqO+v3fAAuFTQZuEc8BCzy3sMXg/46841rVfDA6+ZTaoZxaY
+          oS9sT7WlVc9onfak4wrwiiBF9ohzKQoeyvQMKD83S9yo6bRxC591UmQmPrcDEgFKHlTKm/tt7YHL
+          d6GaFmw227Lqq1LTpEhc46ilH9XDGkKA5JFwaeGgc7IWDgWrhxBb774zd/YOh+8dRMLglAWbG0Sh
+          9XhofRbtvTMW1UasudEEGDnlSmPK4ZphJRd/FK6buBiTA5EeO0FxdA2nWecZeW7dwCbMJqsTxymP
+          2dF3sh2U5CZOcJy0v3ra96Ma+36IHn5u3bcFMFyHf4c86nXqjLqsYRwVZg0b6BkIvmxpElQKgCFr
+          6TRZOq/L4wbjfF+4yKmLzc6HjRiwwIGnGqicrbsaEvGgULHwo+pgKwAo17biZTLPNEM16ftRi9R6
+          ecmMdNIuvIFYQtRmBizM1kChTOjJ2Ngiqzx/PA4JpcbuDHJQhnR2gscs2wCjoLyYLAdpjI/0ZYDy
+          Wljn7GhIDwpq99sda9dX7p8vB8dStRMvVTtfO+uvrXYGE1TBkvr1hTHmAgObUYn6b1ZAQ7/HKhq6
+          pMnXacoDo1S6z/cKA5TWY2PDsa5vp+8V9qT86qTs4WVNkqEI8vpw/sLycOH2gg2qzBL7o0TQNiXN
+          iu3AKfsTMfr85F7qCCXoUMqAS+Sx74DS43cjl6ptxsDoEOsrdLG+3aQI8vD6Hl6o67ucz30G3vyf
+          DNjz85Bs8BlYSQH7PesTFDXRRAd4mE/7G9wM4vX5+U12T51P+3Us5ibmwlfavh882jfXtrb8Kdan
+          6dd3plsmYBNG/2L8GM7rtUOmlQSW3KN8cz4xz8nSMPA6ADF4OZAz6aCsEMuaSIw/j3msL0nne/zm
+          074fpL59N9Pjdz/X90PTVW2oQ66/z/iqSLUaLcWiJViX73ET9E2owmpIYkLeJteymEx7u4+aYQTL
+          QbCkfn1Qe5bseSMusqo40Ybf5+EFIFII1vdxzSLIiSRFJ8W1ags6YoK7SY9fodLvBc2g9utDXtXT
+          5oZkLwAtglQ2A5Dy2u7e3dUh6HYBLIeCpTYpAjvcwEbskd/fA1BXihIxwuOWWaHQUUaXm6C9wojD
+          Kni/Pl4qSqLIe7W8vfwxkSP1/ahZKwvdHt52Wt7OkCK1tRqg7o+JDcIocTEbaFpHk38hxrkpIKBE
+          XycWa54qUsJZ7ooc84GjZ08TjWaY63Ov7gUYnLvg2UthOXiY0wyVXN5e19ehYvQybkulewGam768
+          vZ2yigL2mDIrx9ab0z7brMEv9miIpoVXtCI5lrI4mra1G32r+1zVDFthL8BTzaCWtw9SlGuGy7fY
+          yqJhPqphRcgSXjwxrcdKO6IFLG39QNNYTddbdIz2KZfMSHnDPr1myAXNIMyDimbY78Se5H+gGdSK
+          7Wa4EkXbKntMOmqGM6zS0Qqewm4UjgKW3LN2rreh3K9vrTBrNu1My7in+cG9ts3272sGBSuc79iu
+          Cdm3U2bNg/XQuizs2u0vJ9flCCZYxWLT2ljpxDrfry9XLzeRazXDb+zHUTRDLWsGZT8ObUGnqw3R
+          gzXQaorXPTJpP3hGrXDo1xfN8Gol0eoPNEM+pxn2Ws1w+KeagXl3RTOwLTl3VTM8aMrrCbHwSgP+
+          pL9o8NrlJsZW96lWM+RTzZAP3uqpZjjOaYaTqhloR5nrTN+P9qapOvpdzYDj5rEmcDAhCs1Fo+jF
+          /qJp+oJmyLWaYSdoBiFHL/X41WuGk6oZyC6Ti04z3MZGYa9phseMZiBGaPGmCJ72QkIiVNNLcwiX
+          fFmv05c1w2Qe1PYXfS18Nezh/Z5qhivZGX7TmOC8ZpgxQCIbeAcJvO4O7sUJfq9tbZL+sWZgmwdH
+          zaDud57T7dVJ1Qzory4azXC7TfcvdQOzfkszIK9cQ7qikx+q3a+e2+BYUDTTtjabRGQGVskbnvWa
+          4TijGSb9+lhXNY1maHVNB55phjlm3aQrOtHrFC1D0qQwjJ5fGUDuHj0RWOuN1DJT3Ec/NGhQwZo3
+          w8NwSbSj3GOU2iFxWxe4YQsedS68zW8Q70ZL7KaLHBWxe+FNLtwHV6EDvQX4yNvAxZje7KW7NlK1
+          I9syL+wC3yv6oCx1QuooXYODbRQ80e5p3/VlXPkJl4m7Uq+k6PNJPeiPhjZfLqm5Ch25EB27vqGv
+          v+DVP7v+oDx5rPgqKl5NLz+oGUSfaF2jVLcrdYXAGXhauksnlZ1ypYu97gJZ0EIVrm9ovemvB2n+
+          78qZT6+c+X9jo4K21djgeQAAAABJRU5ErkJggg==
+          B64
+          base64 -d > $R/drawable-nodpi/preview_phrase.png <<'B64'
+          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
+          7doPplvkAAAAAElFTkSuQmCC
+          B64
+          for row in "violet 2a2f66 1a1e40 363c80 9b8cff" "forest 1d4a3b 122b23 2a6a54 4fd1a5" "rose 5a2450 351530 7a3a6e ff8fc0" "ocean 17466b 0f2c45 2a6a99 5cc8ff" "sunset 5c3320 331c12 8a5232 ffa45c" "mono 2b2b2b 161616 4a4a4a ffffff"; do
+            set -- $row
+            cat > $R/drawable/widget_bg_$1.xml <<XML
+          <?xml version="1.0" encoding="utf-8"?>
+          <shape xmlns:android="http://schemas.android.com/apk/res/android" android:shape="rectangle">
+              <gradient android:startColor="#$2" android:endColor="#$3" android:angle="315" />
+              <stroke android:width="2dp" android:color="#$4" />
+              <corners android:radius="24dp" />
+          </shape>
+          XML
+            cat > $R/drawable/chip_$1.xml <<XML
+          <?xml version="1.0" encoding="utf-8"?>
+          <shape xmlns:android="http://schemas.android.com/apk/res/android" android:shape="rectangle">
+              <solid android:color="#$5" />
+              <corners android:radius="14dp" />
+          </shape>
+          XML
+          done
+          cat > $R/layout/widget_kartochki.xml <<'XML'
+          <?xml version="1.0" encoding="utf-8"?>
+          <LinearLayout xmlns:android="http://schemas.android.com/apk/res/android"
+              android:id="@+id/widget_root"
+              android:layout_width="match_parent" android:layout_height="match_parent"
+              android:orientation="horizontal" android:gravity="center_vertical"
+              android:padding="8dp" android:background="@drawable/widget_bg_violet">
+              <FrameLayout android:layout_width="88dp" android:layout_height="match_parent">
+                  <ImageView android:id="@+id/w_happy" android:layout_width="match_parent" android:layout_height="match_parent"
+                      android:src="@drawable/banana_happy" android:scaleType="fitCenter" />
+                  <ViewFlipper android:id="@+id/w_sad" android:layout_width="match_parent" android:layout_height="match_parent"
+                      android:visibility="gone" android:autoStart="true" android:flipInterval="650">
+                      <ImageView android:layout_width="match_parent" android:layout_height="match_parent"
+                          android:id="@+id/w_sad1" android:src="@drawable/banana_sad1" android:scaleType="fitCenter" />
+                      <ImageView android:layout_width="match_parent" android:layout_height="match_parent"
+                          android:id="@+id/w_sad2" android:src="@drawable/banana_sad2" android:scaleType="fitCenter" />
+                  </ViewFlipper>
+              </FrameLayout>
+              <LinearLayout android:layout_width="0dp" android:layout_height="wrap_content"
+                  android:layout_weight="1" android:orientation="vertical" android:paddingLeft="6dp">
+                  <LinearLayout android:layout_width="match_parent" android:layout_height="wrap_content"
+                      android:orientation="horizontal" android:gravity="center_vertical">
+                      <ImageView android:layout_width="26dp" android:layout_height="26dp"
+                          android:src="@drawable/widget_fire" android:scaleType="fitCenter" />
+                      <TextView android:id="@+id/w_line1" android:layout_width="wrap_content"
+                          android:layout_height="wrap_content" android:text="0" android:paddingLeft="4dp"
+                          android:textColor="#FFFFFFFF" android:textSize="26sp" android:textStyle="bold" />
+                  </LinearLayout>
+                  <TextView android:id="@+id/w_line2" android:layout_width="match_parent"
+                      android:layout_height="wrap_content" android:text="" android:maxLines="1"
+                      android:textColor="#CCFFFFFF" android:textSize="13sp" />
+                  <TextView android:id="@+id/w_chip" android:layout_width="wrap_content"
+                      android:layout_height="wrap_content" android:layout_marginTop="6dp"
+                      android:paddingLeft="11dp" android:paddingRight="11dp" android:paddingTop="4dp" android:paddingBottom="4dp"
+                      android:background="@drawable/chip_violet" android:maxLines="1"
+                      android:textColor="#FF111111" android:textSize="12sp" android:textStyle="bold" />
+              </LinearLayout>
+          </LinearLayout>
+          XML
+          cat > $R/layout/widget_stats.xml <<'XML'
+          <?xml version="1.0" encoding="utf-8"?>
+          <LinearLayout xmlns:android="http://schemas.android.com/apk/res/android"
+              android:id="@+id/widget_root"
+              android:layout_width="match_parent" android:layout_height="match_parent"
+              android:orientation="horizontal" android:gravity="center_vertical"
+              android:padding="8dp" android:background="@drawable/widget_bg_violet">
+              <ImageView android:id="@+id/w_s_mascot" android:layout_width="68dp" android:layout_height="match_parent"
+                  android:src="@drawable/banana_happy" android:scaleType="fitCenter" />
+              <LinearLayout android:layout_width="0dp" android:layout_height="match_parent"
+                  android:layout_weight="1" android:orientation="vertical" android:paddingLeft="4dp" android:gravity="center_vertical">
+                  <LinearLayout android:layout_width="match_parent" android:layout_height="wrap_content"
+                      android:orientation="horizontal" android:gravity="center_vertical">
+                      <ImageView android:layout_width="24dp" android:layout_height="24dp"
+                          android:src="@drawable/widget_fire" android:scaleType="fitCenter" />
+                      <TextView android:id="@+id/w_s_num" android:layout_width="wrap_content"
+                          android:layout_height="wrap_content" android:text="0" android:paddingLeft="3dp"
+                          android:textColor="#FFFFFFFF" android:textSize="24sp" android:textStyle="bold" />
+                      <TextView android:id="@+id/w_s_sub" android:layout_width="0dp" android:layout_weight="1"
+                          android:layout_height="wrap_content" android:paddingLeft="5dp" android:maxLines="1"
+                          android:textColor="#BBFFFFFF" android:textSize="11sp" />
+                      <TextView android:id="@+id/w_s_chip" android:layout_width="wrap_content"
+                          android:layout_height="wrap_content" android:maxLines="1"
+                          android:paddingLeft="10dp" android:paddingRight="10dp" android:paddingTop="3dp" android:paddingBottom="3dp"
+                          android:background="@drawable/chip_violet"
+                          android:textColor="#FF111111" android:textSize="11sp" android:textStyle="bold" />
+                  </LinearLayout>
+                  <ImageView android:id="@+id/w_s_chart" android:layout_width="match_parent" android:layout_height="0dp"
+                      android:layout_weight="1" android:scaleType="fitXY" android:layout_marginTop="4dp" />
+                  <TextView android:id="@+id/w_s_foot" android:layout_width="match_parent"
+                      android:layout_height="wrap_content" android:maxLines="1"
+                      android:textColor="#AAFFFFFF" android:textSize="10sp" />
+              </LinearLayout>
+          </LinearLayout>
+          XML
+          cat > $R/drawable/bubble.xml <<'XML'
+          <?xml version="1.0" encoding="utf-8"?>
+          <shape xmlns:android="http://schemas.android.com/apk/res/android" android:shape="rectangle">
+              <solid android:color="#FFFFFFFF" />
+              <corners android:topLeftRadius="16dp" android:topRightRadius="16dp" android:bottomRightRadius="16dp" android:bottomLeftRadius="4dp" />
+          </shape>
+          XML
+          cat > $R/layout/widget_level.xml <<'XML'
+          <?xml version="1.0" encoding="utf-8"?>
+          <LinearLayout xmlns:android="http://schemas.android.com/apk/res/android"
+              android:id="@+id/widget_root"
+              android:layout_width="match_parent" android:layout_height="match_parent"
+              android:orientation="horizontal" android:gravity="center_vertical"
+              android:padding="8dp" android:background="@drawable/widget_bg_violet">
+              <ImageView android:id="@+id/w_l_mascot" android:layout_width="72dp" android:layout_height="match_parent"
+                  android:src="@drawable/banana_happy" android:scaleType="fitCenter" />
+              <LinearLayout android:layout_width="0dp" android:layout_height="match_parent"
+                  android:layout_weight="1" android:orientation="vertical" android:paddingLeft="4dp" android:gravity="center_vertical">
+                  <LinearLayout android:layout_width="match_parent" android:layout_height="wrap_content"
+                      android:orientation="horizontal" android:gravity="center_vertical">
+                      <TextView android:id="@+id/w_l_lvl" android:layout_width="wrap_content"
+                          android:layout_height="wrap_content" android:maxLines="1"
+                          android:textColor="#FFFFFFFF" android:textSize="20sp" android:textStyle="bold" />
+                      <TextView android:id="@+id/w_l_rank" android:layout_width="0dp" android:layout_weight="1"
+                          android:layout_height="wrap_content" android:paddingLeft="6dp" android:maxLines="1"
+                          android:textColor="#BBFFFFFF" android:textSize="12sp" />
+                  </LinearLayout>
+                  <ImageView android:id="@+id/w_l_bar" android:layout_width="match_parent" android:layout_height="9dp"
+                      android:layout_marginTop="5dp" android:layout_marginBottom="5dp" android:scaleType="fitXY" />
+                  <LinearLayout android:layout_width="match_parent" android:layout_height="wrap_content"
+                      android:orientation="horizontal" android:gravity="center_vertical">
+                      <TextView android:id="@+id/w_l_xp" android:layout_width="0dp" android:layout_weight="1"
+                          android:layout_height="wrap_content" android:maxLines="1"
+                          android:textColor="#CCFFFFFF" android:textSize="11sp" />
+                      <TextView android:id="@+id/w_l_chip" android:layout_width="wrap_content"
+                          android:layout_height="wrap_content" android:maxLines="1"
+                          android:paddingLeft="10dp" android:paddingRight="10dp" android:paddingTop="3dp" android:paddingBottom="3dp"
+                          android:background="@drawable/chip_violet"
+                          android:textColor="#FF111111" android:textSize="11sp" android:textStyle="bold" />
+                  </LinearLayout>
+              </LinearLayout>
+          </LinearLayout>
+          XML
+          cat > $R/layout/widget_phrase.xml <<'XML'
+          <?xml version="1.0" encoding="utf-8"?>
+          <LinearLayout xmlns:android="http://schemas.android.com/apk/res/android"
+              android:id="@+id/widget_root"
+              android:layout_width="match_parent" android:layout_height="match_parent"
+              android:orientation="horizontal" android:gravity="center_vertical"
+              android:padding="8dp" android:background="@drawable/widget_bg_violet">
+              <ImageView android:id="@+id/w_p_mascot" android:layout_width="84dp" android:layout_height="match_parent"
+                  android:src="@drawable/banana_happy" android:scaleType="fitCenter" />
+              <LinearLayout android:layout_width="0dp" android:layout_height="match_parent"
+                  android:layout_weight="1" android:orientation="vertical" android:paddingLeft="4dp" android:gravity="center_vertical">
+                  <TextView android:id="@+id/w_p_text" android:layout_width="match_parent"
+                      android:layout_height="wrap_content" android:background="@drawable/bubble"
+                      android:paddingLeft="12dp" android:paddingRight="12dp" android:paddingTop="8dp" android:paddingBottom="8dp"
+                      android:maxLines="3" android:ellipsize="end"
+                      android:textColor="#FF14173A" android:textSize="14sp" android:textStyle="bold" />
+                  <LinearLayout android:layout_width="match_parent" android:layout_height="wrap_content"
+                      android:layout_marginTop="6dp" android:orientation="horizontal" android:gravity="center_vertical">
+                      <ImageView android:layout_width="18dp" android:layout_height="18dp"
+                          android:src="@drawable/widget_fire" android:scaleType="fitCenter" />
+                      <TextView android:id="@+id/w_p_streak" android:layout_width="0dp" android:layout_weight="1"
+                          android:layout_height="wrap_content" android:paddingLeft="4dp" android:maxLines="1"
+                          android:textColor="#CCFFFFFF" android:textSize="11sp" />
+                      <TextView android:id="@+id/w_p_chip" android:layout_width="wrap_content"
+                          android:layout_height="wrap_content" android:maxLines="1"
+                          android:paddingLeft="11dp" android:paddingRight="11dp" android:paddingTop="3dp" android:paddingBottom="3dp"
+                          android:background="@drawable/chip_violet"
+                          android:textColor="#FF111111" android:textSize="11sp" android:textStyle="bold" />
+                  </LinearLayout>
+              </LinearLayout>
+          </LinearLayout>
+          XML
+          cat > $R/xml/widget_kartochki_info.xml <<'XML'
+          <?xml version="1.0" encoding="utf-8"?>
+          <appwidget-provider xmlns:android="http://schemas.android.com/apk/res/android"
+              android:minWidth="180dp" android:minHeight="100dp"
+              android:minResizeWidth="150dp" android:minResizeHeight="70dp"
+              android:targetCellWidth="3" android:targetCellHeight="2"
+              android:updatePeriodMillis="1800000"
+              android:initialLayout="@layout/widget_kartochki"
+              android:previewImage="@drawable/preview_streak"
+              android:resizeMode="horizontal|vertical"
+              android:widgetCategory="home_screen" />
+          XML
+          cat > $R/xml/widget_stats_info.xml <<'XML'
+          <?xml version="1.0" encoding="utf-8"?>
+          <appwidget-provider xmlns:android="http://schemas.android.com/apk/res/android"
+              android:minWidth="250dp" android:minHeight="110dp"
+              android:minResizeWidth="200dp" android:minResizeHeight="90dp"
+              android:targetCellWidth="4" android:targetCellHeight="2"
+              android:updatePeriodMillis="1800000"
+              android:initialLayout="@layout/widget_stats"
+              android:previewImage="@drawable/preview_stats"
+              android:resizeMode="horizontal|vertical"
+              android:widgetCategory="home_screen" />
+          XML
+          cat > $R/xml/widget_level_info.xml <<'XML'
+          <?xml version="1.0" encoding="utf-8"?>
+          <appwidget-provider xmlns:android="http://schemas.android.com/apk/res/android"
+              android:minWidth="250dp" android:minHeight="100dp"
+              android:minResizeWidth="200dp" android:minResizeHeight="70dp"
+              android:targetCellWidth="4" android:targetCellHeight="2"
+              android:updatePeriodMillis="1800000"
+              android:initialLayout="@layout/widget_level"
+              android:previewImage="@drawable/preview_level"
+              android:resizeMode="horizontal|vertical"
+              android:widgetCategory="home_screen" />
+          XML
+          cat > $R/xml/widget_phrase_info.xml <<'XML'
+          <?xml version="1.0" encoding="utf-8"?>
+          <appwidget-provider xmlns:android="http://schemas.android.com/apk/res/android"
+              android:minWidth="250dp" android:minHeight="100dp"
+              android:minResizeWidth="200dp" android:minResizeHeight="70dp"
+              android:targetCellWidth="4" android:targetCellHeight="2"
+              android:updatePeriodMillis="1800000"
+              android:initialLayout="@layout/widget_phrase"
+              android:previewImage="@drawable/preview_phrase"
+              android:resizeMode="horizontal|vertical"
+              android:widgetCategory="home_screen" />
+          XML
+          cat > $D/KartWidget.java <<'JAVA'
+          package com.kartochki.app;
+
+          import android.app.PendingIntent;
+          import android.appwidget.AppWidgetManager;
+          import android.appwidget.AppWidgetProvider;
+          import android.content.ComponentName;
+          import android.content.Context;
+          import android.content.Intent;
+          import android.content.SharedPreferences;
+          import android.view.View;
+          import android.widget.RemoteViews;
+          import java.text.SimpleDateFormat;
+          import java.util.Calendar;
+          import java.util.Date;
+          import java.util.Locale;
+
+          public class KartWidget extends AppWidgetProvider {
+              static final String[][] PAL = {
+                  {"violet", "#9b8cff"}, {"forest", "#4fd1a5"}, {"rose", "#ff8fc0"},
+                  {"ocean", "#5cc8ff"}, {"sunset", "#ffa45c"}, {"mono", "#ffffff"}};
+
+              static int accent(String pal) {
+                  for (String[] p : PAL) if (p[0].equals(pal)) return android.graphics.Color.parseColor(p[1]);
+                  return android.graphics.Color.parseColor("#9b8cff");
+              }
+              static android.graphics.Bitmap mascot(Context c, String name) {
+                  try {
+                      java.io.File f = new java.io.File(c.getFilesDir(), "mascot_" + name + ".png");
+                      if (f.exists()) return android.graphics.BitmapFactory.decodeFile(f.getAbsolutePath());
+                  } catch (Throwable e) { }
+                  return null;
+              }
+              static void putMascot(Context c, RemoteViews v, int viewId, String name, String fallback) {
+                  android.graphics.Bitmap b = mascot(c, name);
+                  if (b != null) v.setImageViewBitmap(viewId, b);
+                  else v.setImageViewResource(viewId, res(c, fallback, "drawable"));
+              }
+              static int res(Context c, String name, String type) {
+                  return c.getResources().getIdentifier(name, type, c.getPackageName());
+              }
+              /* серия под угрозой: серия есть, сегодня ещё не засчитана, уже вечер */
+              static boolean isSad(SharedPreferences sp) {
+                  int streak = 0;
+                  try { streak = Integer.parseInt(sp.getString("num", "0")); } catch (Exception e) {}
+                  String today = new SimpleDateFormat("yyyy-MM-dd", Locale.US).format(new Date());
+                  boolean done = today.equals(sp.getString("doneDay", ""));
+                  return streak > 0 && !done && Calendar.getInstance().get(Calendar.HOUR_OF_DAY) >= 17;
+              }
+              static PendingIntent openApp(Context c) {
+                  Intent i = new Intent(c, MainActivity.class);
+                  i.setFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_CLEAR_TOP);
+                  return PendingIntent.getActivity(c, 0, i, PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE);
+              }
+              static void render(Context c, AppWidgetManager m, int[] ids) {
+                  SharedPreferences sp = c.getSharedPreferences("kart_widget", Context.MODE_PRIVATE);
+                  String pal = sp.getString("pal", "violet");
+                  boolean sad = isSad(sp);
+                  for (int id : ids) {
+                      RemoteViews v = new RemoteViews(c.getPackageName(), R.layout.widget_kartochki);
+                      int bg = res(c, "widget_bg_" + pal, "drawable"), chip = res(c, "chip_" + pal, "drawable");
+                      if (bg != 0) v.setInt(R.id.widget_root, "setBackgroundResource", bg);
+                      if (chip != 0) v.setInt(R.id.w_chip, "setBackgroundResource", chip);
+                      putMascot(c, v, R.id.w_happy, "happy", "banana_happy");
+                      putMascot(c, v, R.id.w_sad1, "sad1", "banana_sad1");
+                      putMascot(c, v, R.id.w_sad2, "sad2", "banana_sad2");
+                      v.setViewVisibility(R.id.w_happy, sad ? View.GONE : View.VISIBLE);
+                      v.setViewVisibility(R.id.w_sad, sad ? View.VISIBLE : View.GONE);
+                      v.setTextViewText(R.id.w_line1, sp.getString("num", "0"));
+                      v.setTextViewText(R.id.w_line2, sp.getString(sad ? "sub_sad" : "sub_ok", ""));
+                      v.setTextViewText(R.id.w_chip, sp.getString(sad ? "chip_sad" : "chip_ok", ""));
+                      v.setOnClickPendingIntent(R.id.widget_root, openApp(c));
+                      m.updateAppWidget(id, v);
+                  }
+              }
+              @Override
+              public void onUpdate(Context c, AppWidgetManager m, int[] ids) { render(c, m, ids); }
+              static void refreshAll(Context c) {
+                  AppWidgetManager m = AppWidgetManager.getInstance(c);
+                  int[] ids = m.getAppWidgetIds(new ComponentName(c, KartWidget.class));
+                  if (ids != null && ids.length > 0) render(c, m, ids);
+              }
+          }
+          JAVA
+          cat > $D/KartStatsWidget.java <<'JAVA'
+          package com.kartochki.app;
+
+          import android.appwidget.AppWidgetManager;
+          import android.appwidget.AppWidgetProvider;
+          import android.content.ComponentName;
+          import android.content.Context;
+          import android.content.SharedPreferences;
+          import android.graphics.Bitmap;
+          import android.graphics.Canvas;
+          import android.graphics.DashPathEffect;
+          import android.graphics.Paint;
+          import android.graphics.RectF;
+          import android.os.Bundle;
+          import android.widget.RemoteViews;
+
+          public class KartStatsWidget extends AppWidgetProvider {
+              static Bitmap chart(Context c, SharedPreferences sp, int wPx, int hPx, int acc) {
+                  Bitmap b = Bitmap.createBitmap(Math.max(wPx, 60), Math.max(hPx, 30), Bitmap.Config.ARGB_8888);
+                  Canvas cv = new Canvas(b);
+                  float d = c.getResources().getDisplayMetrics().density;
+                  String[] vs = sp.getString("week", "0,0,0,0,0,0,0").split(",");
+                  String[] ls = sp.getString("wl", ",,,,,,").split(",", -1);
+                  int n = vs.length;
+                  float goal = 20;
+                  try { goal = Float.parseFloat(sp.getString("goal", "20")); } catch (Exception e) {}
+                  float mx = Math.max(goal, 1);
+                  float[] val = new float[n];
+                  for (int i = 0; i < n; i++) {
+                      try { val[i] = Float.parseFloat(vs[i]); } catch (Exception e) { val[i] = 0; }
+                      mx = Math.max(mx, val[i]);
+                  }
+                  float lab = 12 * d, W = b.getWidth(), H = b.getHeight(), top = 2 * d, base = H - lab - 2 * d;
+                  float slot = W / n, bw = slot * 0.56f, ch = base - top;
+                  Paint p = new Paint(Paint.ANTI_ALIAS_FLAG);
+                  p.setStyle(Paint.Style.STROKE);
+                  p.setStrokeWidth(1.2f * d);
+                  p.setColor((acc & 0x00FFFFFF) | 0x8C000000);
+                  p.setPathEffect(new DashPathEffect(new float[]{4 * d, 3 * d}, 0));
+                  float gy = base - goal / mx * ch;
+                  cv.drawLine(0, gy, W, gy, p);
+                  p.setPathEffect(null);
+                  p.setStyle(Paint.Style.FILL);
+                  Paint t = new Paint(Paint.ANTI_ALIAS_FLAG);
+                  t.setColor(0xB3FFFFFF);
+                  t.setTextSize(9 * d);
+                  t.setTextAlign(Paint.Align.CENTER);
+                  for (int i = 0; i < n; i++) {
+                      float x = i * slot + slot / 2, h = Math.max(3 * d, val[i] / mx * ch);
+                      p.setColor(i == n - 1 ? acc : ((acc & 0x00FFFFFF) | 0x80000000));
+                      cv.drawRoundRect(new RectF(x - bw / 2, base - h, x + bw / 2, base), 3 * d, 3 * d, p);
+                      if (i < ls.length) cv.drawText(ls[i], x, H - 2 * d, t);
+                  }
+                  return b;
+              }
+              static void render(Context c, AppWidgetManager m, int[] ids) {
+                  SharedPreferences sp = c.getSharedPreferences("kart_widget", Context.MODE_PRIVATE);
+                  String pal = sp.getString("pal", "violet");
+                  boolean sad = KartWidget.isSad(sp);
+                  int acc = KartWidget.accent(pal);
+                  float d = c.getResources().getDisplayMetrics().density;
+                  for (int id : ids) {
+                      RemoteViews v = new RemoteViews(c.getPackageName(), R.layout.widget_stats);
+                      int bg = KartWidget.res(c, "widget_bg_" + pal, "drawable"), chip = KartWidget.res(c, "chip_" + pal, "drawable");
+                      if (bg != 0) v.setInt(R.id.widget_root, "setBackgroundResource", bg);
+                      if (chip != 0) v.setInt(R.id.w_s_chip, "setBackgroundResource", chip);
+                      KartWidget.putMascot(c, v, R.id.w_s_mascot, sad ? "sad1" : "happy", sad ? "banana_sad1" : "banana_happy");
+                      v.setTextViewText(R.id.w_s_num, sp.getString("num", "0"));
+                      v.setTextViewText(R.id.w_s_sub, sp.getString("s_sub", ""));
+                      v.setTextViewText(R.id.w_s_chip, sp.getString("s_chip", ""));
+                      v.setTextViewText(R.id.w_s_foot, sp.getString("s_foot", ""));
+                      Bundle o = m.getAppWidgetOptions(id);
+                      float wd = o != null ? o.getInt(AppWidgetManager.OPTION_APPWIDGET_MIN_WIDTH, 250) : 250;
+                      float hd = o != null ? o.getInt(AppWidgetManager.OPTION_APPWIDGET_MIN_HEIGHT, 110) : 110;
+                      int cw = (int) (Math.max(120, wd - 16 - 68 - 4) * d), chh = (int) (Math.max(34, hd - 16 - 24 - 16 - 6) * d);
+                      v.setImageViewBitmap(R.id.w_s_chart, chart(c, sp, cw, chh, acc));
+                      v.setOnClickPendingIntent(R.id.widget_root, KartWidget.openApp(c));
+                      m.updateAppWidget(id, v);
+                  }
+              }
+              @Override
+              public void onUpdate(Context c, AppWidgetManager m, int[] ids) { render(c, m, ids); }
+              @Override
+              public void onAppWidgetOptionsChanged(Context c, AppWidgetManager m, int id, Bundle o) { render(c, m, new int[]{id}); }
+              static void refreshAll(Context c) {
+                  AppWidgetManager m = AppWidgetManager.getInstance(c);
+                  int[] ids = m.getAppWidgetIds(new ComponentName(c, KartStatsWidget.class));
+                  if (ids != null && ids.length > 0) render(c, m, ids);
+              }
+          }
+          JAVA 
+          cat > $D/KartLevelWidget.java <<'JAVA'
+          package com.kartochki.app;
+
+          import android.appwidget.AppWidgetManager;
+          import android.appwidget.AppWidgetProvider;
+          import android.content.ComponentName;
+          import android.content.Context;
+          import android.content.SharedPreferences;
+          import android.graphics.Bitmap;
+          import android.graphics.Canvas;
+          import android.graphics.Paint;
+          import android.graphics.RectF;
+          import android.os.Bundle;
+          import android.widget.RemoteViews;
+
+          public class KartLevelWidget extends AppWidgetProvider {
+              static Bitmap bar(Context c, int pct, int acc, int wPx) {
+                  float d = c.getResources().getDisplayMetrics().density;
+                  int h = (int) (9 * d);
+                  Bitmap b = Bitmap.createBitmap(Math.max(wPx, 80), h, Bitmap.Config.ARGB_8888);
+                  Canvas cv = new Canvas(b);
+                  Paint p = new Paint(Paint.ANTI_ALIAS_FLAG);
+                  p.setColor(0x33FFFFFF);
+                  cv.drawRoundRect(new RectF(0, 0, b.getWidth(), h), h / 2f, h / 2f, p);
+                  p.setColor(acc);
+                  float w = Math.max(h, b.getWidth() * Math.max(0, Math.min(100, pct)) / 100f);
+                  cv.drawRoundRect(new RectF(0, 0, w, h), h / 2f, h / 2f, p);
+                  return b;
+              }
+              static void render(Context c, AppWidgetManager m, int[] ids) {
+                  SharedPreferences sp = c.getSharedPreferences("kart_widget", Context.MODE_PRIVATE);
+                  String pal = sp.getString("pal", "violet");
+                  boolean sad = KartWidget.isSad(sp);
+                  int acc = KartWidget.accent(pal), pct = 0;
+                  try { pct = Integer.parseInt(sp.getString("lvl_pct", "0")); } catch (Exception e) {}
+                  float d = c.getResources().getDisplayMetrics().density;
+                  for (int id : ids) {
+                      RemoteViews v = new RemoteViews(c.getPackageName(), R.layout.widget_level);
+                      int bg = KartWidget.res(c, "widget_bg_" + pal, "drawable"), chip = KartWidget.res(c, "chip_" + pal, "drawable");
+                      if (bg != 0) v.setInt(R.id.widget_root, "setBackgroundResource", bg);
+                      if (chip != 0) v.setInt(R.id.w_l_chip, "setBackgroundResource", chip);
+                      KartWidget.putMascot(c, v, R.id.w_l_mascot, sad ? "sad1" : "happy", sad ? "banana_sad1" : "banana_happy");
+                      v.setTextViewText(R.id.w_l_lvl, sp.getString("lvl_t", ""));
+                      v.setTextViewText(R.id.w_l_rank, sp.getString("lvl_rank", ""));
+                      v.setTextViewText(R.id.w_l_xp, sp.getString("lvl_xp", ""));
+                      v.setTextViewText(R.id.w_l_chip, sp.getString("lvl_chip", ""));
+                      Bundle o = m.getAppWidgetOptions(id);
+                      float wd = o != null ? o.getInt(AppWidgetManager.OPTION_APPWIDGET_MIN_WIDTH, 250) : 250;
+                      v.setImageViewBitmap(R.id.w_l_bar, bar(c, pct, acc, (int) (Math.max(100, wd - 16 - 76 - 4) * d)));
+                      v.setOnClickPendingIntent(R.id.widget_root, KartWidget.openApp(c));
+                      m.updateAppWidget(id, v);
+                  }
+              }
+              @Override
+              public void onUpdate(Context c, AppWidgetManager m, int[] ids) { render(c, m, ids); }
+              @Override
+              public void onAppWidgetOptionsChanged(Context c, AppWidgetManager m, int id, Bundle o) { render(c, m, new int[]{id}); }
+              static void refreshAll(Context c) {
+                  AppWidgetManager m = AppWidgetManager.getInstance(c);
+                  int[] ids = m.getAppWidgetIds(new ComponentName(c, KartLevelWidget.class));
+                  if (ids != null && ids.length > 0) render(c, m, ids);
+              }
+          }
+          JAVA
+          cat > $D/KartPhraseWidget.java <<'JAVA'
+          package com.kartochki.app;
+
+          import android.appwidget.AppWidgetManager;
+          import android.appwidget.AppWidgetProvider;
+          import android.content.ComponentName;
+          import android.content.Context;
+          import android.content.SharedPreferences;
+          import android.widget.RemoteViews;
+
+          public class KartPhraseWidget extends AppWidgetProvider {
+              static void render(Context c, AppWidgetManager m, int[] ids) {
+                  SharedPreferences sp = c.getSharedPreferences("kart_widget", Context.MODE_PRIVATE);
+                  String pal = sp.getString("pal", "violet");
+                  boolean sad = KartWidget.isSad(sp);
+                  for (int id : ids) {
+                      RemoteViews v = new RemoteViews(c.getPackageName(), R.layout.widget_phrase);
+                      int bg = KartWidget.res(c, "widget_bg_" + pal, "drawable"), chip = KartWidget.res(c, "chip_" + pal, "drawable");
+                      if (bg != 0) v.setInt(R.id.widget_root, "setBackgroundResource", bg);
+                      if (chip != 0) v.setInt(R.id.w_p_chip, "setBackgroundResource", chip);
+                      KartWidget.putMascot(c, v, R.id.w_p_mascot, sad ? "sad1" : "happy", sad ? "banana_sad1" : "banana_happy");
+                      v.setTextViewText(R.id.w_p_text, sp.getString("ph_text", ""));
+                      v.setTextViewText(R.id.w_p_streak, sp.getString("ph_streak", ""));
+                      v.setTextViewText(R.id.w_p_chip, sp.getString("ph_chip", ""));
+                      v.setOnClickPendingIntent(R.id.widget_root, KartWidget.openApp(c));
+                      m.updateAppWidget(id, v);
+                  }
+              }
+              @Override
+              public void onUpdate(Context c, AppWidgetManager m, int[] ids) { render(c, m, ids); }
+              static void refreshAll(Context c) {
+                  AppWidgetManager m = AppWidgetManager.getInstance(c);
+                  int[] ids = m.getAppWidgetIds(new ComponentName(c, KartPhraseWidget.class));
+                  if (ids != null && ids.length > 0) render(c, m, ids);
+              }
+          }
+          JAVA 
+          cat > $D/WidgetPlugin.java <<'JAVA'
+          package com.kartochki.app;
+
+          import android.content.Context;
+          import android.content.SharedPreferences;
+          import com.getcapacitor.JSObject;
+          import com.getcapacitor.Plugin;
+          import com.getcapacitor.PluginCall;
+          import com.getcapacitor.PluginMethod;
+          import com.getcapacitor.annotation.CapacitorPlugin;
+          import java.util.Iterator;
+
+          @CapacitorPlugin(name = "AppWidget")
+          public class WidgetPlugin extends Plugin {
+              @PluginMethod
+              public void update(PluginCall call) {
+                  Context c = getContext();
+                  SharedPreferences.Editor e = c.getSharedPreferences("kart_widget", Context.MODE_PRIVATE).edit();
+                  JSObject d = call.getObject("d");
+                  if (d != null) {
+                      Iterator<String> it = d.keys();
+                      while (it.hasNext()) {
+                          String k = it.next();
+                          e.putString(k, String.valueOf(d.opt(k)));
+                      }
+                  }
+                  e.apply();
+                  KartWidget.refreshAll(c);
+                  KartStatsWidget.refreshAll(c);
+                  KartLevelWidget.refreshAll(c);
+                  KartPhraseWidget.refreshAll(c);
+                  call.resolve(new JSObject());
+              }
+
+              @PluginMethod
+              public void setMascot(PluginCall call) {
+                  Context c = getContext();
+                  String[] names = {"happy", "sad1", "sad2"};
+                  for (String n : names) {
+                      String s = call.getString(n);
+                      if (s == null || s.length() < 100) continue;
+                      try {
+                          byte[] b = android.util.Base64.decode(s, android.util.Base64.DEFAULT);
+                          java.io.FileOutputStream o = new java.io.FileOutputStream(new java.io.File(c.getFilesDir(), "mascot_" + n + ".png"));
+                          o.write(b);
+                          o.close();
+                      } catch (Exception e) { }
+                  }
+                  KartWidget.refreshAll(c);
+                  KartStatsWidget.refreshAll(c);
+                  KartLevelWidget.refreshAll(c);
+                  KartPhraseWidget.refreshAll(c);
+                  call.resolve(new JSObject());
+              }
+          }
+          JAVA
+          cat > $D/BackupPlugin.java <<'JAVA'
+          package com.kartochki.app;
+
+          import android.content.ContentValues;
+          import android.content.Context;
+          import android.content.Intent;
+          import android.net.Uri;
+          import android.os.Build;
+          import android.os.Environment;
+          import android.provider.MediaStore;
+          import com.getcapacitor.JSObject;
+          import com.getcapacitor.Plugin;
+          import com.getcapacitor.PluginCall;
+          import com.getcapacitor.PluginMethod;
+          import com.getcapacitor.annotation.CapacitorPlugin;
+          import java.io.File;
+          import java.io.FileOutputStream;
+          import java.io.OutputStream;
+
+          @CapacitorPlugin(name = "AppBackup")
+          public class BackupPlugin extends Plugin {
+              @PluginMethod
+              public void save(PluginCall call) {
+                  String name = call.getString("name", "kartochki-backup.json");
+                  String data = call.getString("data", "");
+                  Context c = getContext();
+                  try {
+                      JSObject r = new JSObject();
+                      if (Build.VERSION.SDK_INT >= 29) {
+                          ContentValues v = new ContentValues();
+                          v.put(MediaStore.MediaColumns.DISPLAY_NAME, name);
+                          v.put(MediaStore.MediaColumns.MIME_TYPE, "application/json");
+                          v.put(MediaStore.MediaColumns.RELATIVE_PATH, Environment.DIRECTORY_DOWNLOADS);
+                          Uri u = c.getContentResolver().insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, v);
+                          if (u == null) { call.reject("insert failed"); return; }
+                          OutputStream o = c.getContentResolver().openOutputStream(u);
+                          o.write(data.getBytes("UTF-8"));
+                          o.close();
+                          r.put("uri", u.toString());
+                          r.put("path", "Download/" + name);
+                      } else {
+                          File dir = c.getExternalFilesDir(null);
+                          File f = new File(dir, name);
+                          FileOutputStream o = new FileOutputStream(f);
+                          o.write(data.getBytes("UTF-8"));
+                          o.close();
+                          r.put("uri", Uri.fromFile(f).toString());
+                          r.put("path", f.getAbsolutePath());
+                      }
+                      call.resolve(r);
+                  } catch (Exception e) {
+                      call.reject(String.valueOf(e.getMessage()));
+                  }
+              }
+
+              @PluginMethod
+              public void open(PluginCall call) {
+                  try {
+                      Intent i = new Intent(Intent.ACTION_VIEW);
+                      i.setDataAndType(Uri.parse(call.getString("uri", "")), "application/json");
+                      i.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION | Intent.FLAG_ACTIVITY_NEW_TASK);
+                      getContext().startActivity(i);
+                      call.resolve(new JSObject());
+                  } catch (Exception e) {
+                      try {
+                          Intent d = new Intent("android.intent.action.VIEW_DOWNLOADS");
+                          d.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+                          getContext().startActivity(d);
+                          call.resolve(new JSObject());
+                      } catch (Exception e2) {
+                          call.reject(String.valueOf(e2.getMessage()));
+                      }
+                  }
+              }
+          }
+          JAVA 
+          python3 - <<'PY'
+          p = 'android/app/src/main/AndroidManifest.xml'
+          s = open(p, encoding='utf-8').read()
+          rec = (
+              '\n <receiver android:name=".KartWidget" android:exported="true" android:label="Бананчик: серия">\n'
+              ' <intent-filter>\n'
+              ' <action android:name="android.appwidget.action.APPWIDGET_UPDATE" />\n'
+              ' </intent-filter>\n'
+              ' <meta-data android:name="android.appwidget.provider"'
+              ' android:resource="@xml/widget_kartochki_info" />\n'
+              ' </receiver>\n'
+              ' <receiver android:name=".KartStatsWidget" android:exported="true" android:label="Бананчик: статистика">\n'
+              ' <intent-filter>\n'
+              ' <action android:name="android.appwidget.action.APPWIDGET_UPDATE" />\n'
+              ' </intent-filter>\n'
+              ' <meta-data android:name="android.appwidget.provider"'
+              ' android:resource="@xml/widget_stats_info" />\n'
+              ' </receiver>\n'
+              ' <receiver android:name=".KartLevelWidget" android:exported="true" android:label="Бананчик: уровень">\n'
+              ' <intent-filter>\n'
+              ' <action android:name="android.appwidget.action.APPWIDGET_UPDATE" />\n'
+              ' </intent-filter>\n'
+              ' <meta-data android:name="android.appwidget.provider"'
+              ' android:resource="@xml/widget_level_info" />\n'
+              ' </receiver>\n'
+              ' <receiver android:name=".KartPhraseWidget" android:exported="true" android:label="Бананчик: фраза">\n'
+              ' <intent-filter>\n'
+              ' <action android:name="android.appwidget.action.APPWIDGET_UPDATE" />\n'
+              ' </intent-filter>\n'
+              ' <meta-data android:name="android.appwidget.provider"'
+              ' android:resource="@xml/widget_phrase_info" />\n'
+              ' </receiver>')
+          assert s.count('</application>') == 1
+          s = s.replace('</application>', rec + '\n </application>')
+          open(p, 'w', encoding='utf-8').write(s)
+          PY
+          grep -n "receiver" android/app/src/main/AndroidManifest.xml
+
+      - name: Sync web files
+        run: npx cap sync android
+
+      - name: Use the same signing key every time (so updates install over old versions)
+        run: |
+          test -f debug.keystore
+          mkdir -p ~/.android
+          cp debug.keystore ~/.android/debug.keystore
+          keytool -list -keystore ~/.android/debug.keystore -storepass android -alias androiddebugkey | head -3
+
+      - name: Build debug APK
+        run: |
+          cd android
+          chmod +x gradlew
+          ./gradlew assembleDebug
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: kartochki-apk
+          path: android/app/build/outputs/apk/debug/app-debug.apk 
