@@ -1,0 +1,908 @@
+name: billymore
+
+on:
+  push:
+    branches: [main, master]
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+
+      - uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: 17
+
+      - name: Install ImageMagick
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y imagemagick
+
+      - name: Prepare files
+        run: |
+          mkdir -p www
+          [ -f index.html ] && cp index.html www/index.html || true
+          ls -R www
+          ls icon-*.png
+
+      - name: Install dependencies
+        run: |
+          npm install
+          MAJOR=$(node -p "require('@capacitor/core/package.json').version.split('.')[0]")
+          npm install @capacitor/app@$MAJOR || true
+
+      - name: Add Android platform
+        run: npx cap add android
+
+      - name: Set app version (each build is newer than the previous one)
+        run: |
+          G=android/app/build.gradle
+          VN=$(node -p "require('./package.json').version")
+          sed -i "s/versionCode [0-9]\+/versionCode ${{ github.run_number }}/; s/versionName \"[^\"]*\"/versionName \"$VN.${{ github.run_number }}\"/" $G
+          grep -n "versionCode\|versionName" $G
+
+      - name: Set app icons
+        run: |
+          IM=$(command -v magick || command -v convert)
+          RES=android/app/src/main/res
+          rm -rf $RES/mipmap-anydpi-v26
+          for pair in mdpi:48 hdpi:72 xhdpi:96 xxhdpi:144 xxxhdpi:192; do
+            d=${pair%%:*}; s=${pair##*:}
+            $IM icon-violet.png -resize ${s}x${s} $RES/mipmap-$d/ic_launcher.png
+            cp $RES/mipmap-$d/ic_launcher.png $RES/mipmap-$d/ic_launcher_round.png
+            cp $RES/mipmap-$d/ic_launcher.png $RES/mipmap-$d/ic_launcher_foreground.png
+            for k in violet forest rose ocean sunset mono; do
+              $IM icon-$k.png -resize ${s}x${s} $RES/mipmap-$d/ic_$k.png
+            done
+          done
+
+      - name: Add notification permissions
+        run: |
+          MANIFEST=android/app/src/main/AndroidManifest.xml
+          sed -i 's#<application#<uses-permission android:name="android.permission.POST_NOTIFICATIONS" />\n <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED" />\n <application#' "$MANIFEST"
+          grep -n "uses-permission" "$MANIFEST"
+
+      - name: Add notification icon (white card-stack silhouette for the status bar)
+        run: |
+          mkdir -p android/app/src/main/res/drawable
+          cat > android/app/src/main/res/drawable/ic_stat_kartochki.xml <<'XML'
+          <?xml version="1.0" encoding="utf-8"?>
+          <vector xmlns:android="http://schemas.android.com/apk/res/android"
+              android:width="24dp" android:height="24dp"
+              android:viewportWidth="24" android:viewportHeight="24">
+              <path android:fillColor="#FFFFFFFF" android:fillType="evenOdd"
+                  android:pathData="M6,6 H15 A2,2 0 0 1 17,8 V20 A2,2 0 0 1 15,22 H6 A2,2 0 0 1 4,20 V8 A2,2 0 0 1 6,6 Z M7,10 H14 V11.5 H7 Z M7,13.5 H14 V15 H7 Z M7,17 H11 V18.5 H7 Z" />
+              <path android:strokeColor="#FFFFFFFF" android:strokeWidth="1.6"
+                  android:strokeLineCap="round" android:strokeLineJoin="round"
+                  android:pathData="M8.5,3.2 H17.5 A2,2 0 0 1 19.5,5.2 V16" />
+          </vector>
+          XML
+          cat android/app/src/main/res/drawable/ic_stat_kartochki.xml
+
+      - name: Add switchable app icons
+        run: |
+          python3 - <<'PY'
+          p = 'android/app/src/main/AndroidManifest.xml'
+          s = open(p, encoding='utf-8').read()
+          cat = '<category android:name="android.intent.category.LAUNCHER" />'
+          assert s.count(cat) == 1, 'LAUNCHER category not found exactly once'
+          s = s.replace(cat, '')
+          al = ''
+          for k in ['violet', 'forest', 'rose', 'ocean', 'sunset', 'mono']:
+              en = 'true' if k == 'violet' else 'false'
+              al += (
+                  '\n <activity-alias android:name=".Icon_' + k + '"'
+                  ' android:targetActivity=".MainActivity"'
+                  ' android:enabled="' + en + '" android:exported="true"'
+                  ' android:icon="@mipmap/ic_' + k + '"'
+                  ' android:roundIcon="@mipmap/ic_' + k + '"'
+                  ' android:label="@string/app_name">\n'
+                  ' <intent-filter>\n'
+                  ' <action android:name="android.intent.action.MAIN" />\n'
+                  ' <category android:name="android.intent.category.LAUNCHER" />\n'
+                  ' </intent-filter>\n'
+                  ' </activity-alias>')
+          assert s.count('</application>') == 1
+          s = s.replace('</application>', al + '\n </application>')
+          open(p, 'w', encoding='utf-8').write(s)
+          PY
+          D=android/app/src/main/java/com/kartochki/app
+          ls $D
+          cat > $D/IconPlugin.java <<'JAVA'
+          package com.kartochki.app;
+
+          import android.content.ComponentName;
+          import android.content.pm.PackageManager;
+          import com.getcapacitor.JSObject;
+          import com.getcapacitor.Plugin;
+          import com.getcapacitor.PluginCall;
+          import com.getcapacitor.PluginMethod;
+          import com.getcapacitor.annotation.CapacitorPlugin;
+
+          @CapacitorPlugin(name = "AppIcon")
+          public class IconPlugin extends Plugin {
+              private static final String[] NAMES = {"violet", "forest", "rose", "ocean", "sunset", "mono"};
+
+              @PluginMethod
+              public void setIcon(PluginCall call) {
+                  String name = call.getString("name", "violet");
+                  boolean ok = false;
+                  for (String n : NAMES) if (n.equals(name)) ok = true;
+                  if (!ok) { call.reject("unknown icon"); return; }
+                  PackageManager pm = getContext().getPackageManager();
+                  String pkg = getContext().getPackageName();
+                  ComponentName target = new ComponentName(pkg, "com.kartochki.app.Icon_" + name);
+                  pm.setComponentEnabledSetting(target, PackageManager.COMPONENT_ENABLED_STATE_ENABLED, PackageManager.DONT_KILL_APP);
+                  for (String n : NAMES) {
+                      if (n.equals(name)) continue;
+                      ComponentName other = new ComponentName(pkg, "com.kartochki.app.Icon_" + n);
+                      pm.setComponentEnabledSetting(other, PackageManager.COMPONENT_ENABLED_STATE_DISABLED, PackageManager.DONT_KILL_APP);
+                  }
+                  call.resolve(new JSObject());
+              }
+          }
+          JAVA
+          cat > $D/MainActivity.java <<'JAVA'
+          package com.kartochki.app;
+
+          import android.os.Bundle;
+          import com.getcapacitor.BridgeActivity;
+
+          public class MainActivity extends BridgeActivity {
+              @Override
+              public void onCreate(Bundle savedInstanceState) {
+                  registerPlugin(IconPlugin.class);
+                  registerPlugin(WidgetPlugin.class);
+                  registerPlugin(BackupPlugin.class);
+                  registerPlugin(BarsPlugin.class);
+                  super.onCreate(savedInstanceState);
+                  try {
+                      getWindow().setBackgroundDrawable(new android.graphics.drawable.ColorDrawable(0xFF0E1226));
+                      getWindow().setNavigationBarColor(0xFF0E1226);
+                      getWindow().setStatusBarColor(0xFF0E1226);
+                      getBridge().getWebView().setOverScrollMode(android.view.View.OVER_SCROLL_NEVER);
+                  } catch (Exception e) { }
+              }
+          }
+          JAVA
+          cat > $D/BarsPlugin.java <<'JAVA'
+          package com.kartochki.app;
+
+          import android.graphics.Color;
+          import android.graphics.drawable.ColorDrawable;
+          import android.view.Window;
+          import androidx.core.view.WindowCompat;
+          import androidx.core.view.WindowInsetsControllerCompat;
+          import com.getcapacitor.Plugin;
+          import com.getcapacitor.PluginCall;
+          import com.getcapacitor.PluginMethod;
+          import com.getcapacitor.annotation.CapacitorPlugin;
+
+          @CapacitorPlugin(name = "AppBars")
+          public class BarsPlugin extends Plugin {
+              @PluginMethod
+              public void set(PluginCall call) {
+                  final String c = call.getString("color", "#0e1226");
+                  final boolean light = call.getBoolean("light", false);
+                  getActivity().runOnUiThread(() -> {
+                      try {
+                          int col = Color.parseColor(c);
+                          Window w = getActivity().getWindow();
+                          w.setBackgroundDrawable(new ColorDrawable(col));
+                          w.setNavigationBarColor(col);
+                          w.setStatusBarColor(col);
+                          WindowInsetsControllerCompat ic = WindowCompat.getInsetsController(w, w.getDecorView());
+                          if (ic != null) {
+                              ic.setAppearanceLightNavigationBars(light);
+                              ic.setAppearanceLightStatusBars(light);
+                          }
+                          getBridge().getWebView().setOverScrollMode(android.view.View.OVER_SCROLL_NEVER);
+                      } catch (Exception e) { }
+                  });
+                  call.resolve();
+              }
+          }
+          JAVA
+          cat android/app/src/main/AndroidManifest.xml
+
+      - name: Add home screen widget
+        run: |
+          R=android/app/src/main/res
+          D=android/app/src/main/java/com/kartochki/app
+          mkdir -p $R/drawable-nodpi $R/layout $R/xml $R/drawable
+          cp banana_happy.png banana_sad1.png banana_sad2.png preview_streak.png preview_stats.png preview_level.png preview_phrase.png $R/drawable-nodpi/
+          cat > $R/drawable/widget_fire.xml <<'XML'
+          <?xml version="1.0" encoding="utf-8"?>
+          <vector xmlns:android="http://schemas.android.com/apk/res/android"
+              android:width="24dp" android:height="24dp" android:viewportWidth="24" android:viewportHeight="24">
+              <path android:fillColor="#FFFF9A2E" android:pathData="M12,2 C12,6 7,8 7,14 A5,5 0 0 0 17,14 C17,11 15,10 15,8 C13.5,9 13,10 12,10 C12,7 12.5,4 12,2 Z" />
+          </vector>
+          XML
+          for row in "violet 2a2f66 1a1e40 363c80 9b8cff" "forest 1d4a3b 122b23 2a6a54 4fd1a5" "rose 5a2450 351530 7a3a6e ff8fc0" "ocean 17466b 0f2c45 2a6a99 5cc8ff" "sunset 5c3320 331c12 8a5232 ffa45c" "mono 2b2b2b 161616 4a4a4a ffffff"; do
+            set -- $row
+            cat > $R/drawable/widget_bg_$1.xml <<XML
+          <?xml version="1.0" encoding="utf-8"?>
+          <shape xmlns:android="http://schemas.android.com/apk/res/android" android:shape="rectangle">
+              <gradient android:startColor="#$2" android:endColor="#$3" android:angle="315" />
+              <stroke android:width="2dp" android:color="#$4" />
+              <corners android:radius="24dp" />
+          </shape>
+          XML
+            cat > $R/drawable/chip_$1.xml <<XML
+          <?xml version="1.0" encoding="utf-8"?>
+          <shape xmlns:android="http://schemas.android.com/apk/res/android" android:shape="rectangle">
+              <solid android:color="#$5" />
+              <corners android:radius="14dp" />
+          </shape>
+          XML
+          done
+          cat > $R/layout/widget_kartochki.xml <<'XML'
+          <?xml version="1.0" encoding="utf-8"?>
+          <LinearLayout xmlns:android="http://schemas.android.com/apk/res/android"
+              android:id="@+id/widget_root"
+              android:layout_width="match_parent" android:layout_height="match_parent"
+              android:orientation="horizontal" android:gravity="center_vertical"
+              android:padding="8dp" android:background="@drawable/widget_bg_violet">
+              <FrameLayout android:layout_width="88dp" android:layout_height="match_parent">
+                  <ImageView android:id="@+id/w_happy" android:layout_width="match_parent" android:layout_height="match_parent"
+                      android:src="@drawable/banana_happy" android:scaleType="fitCenter" />
+                  <ViewFlipper android:id="@+id/w_sad" android:layout_width="match_parent" android:layout_height="match_parent"
+                      android:visibility="gone" android:autoStart="true" android:flipInterval="650">
+                      <ImageView android:layout_width="match_parent" android:layout_height="match_parent"
+                          android:id="@+id/w_sad1" android:src="@drawable/banana_sad1" android:scaleType="fitCenter" />
+                      <ImageView android:layout_width="match_parent" android:layout_height="match_parent"
+                          android:id="@+id/w_sad2" android:src="@drawable/banana_sad2" android:scaleType="fitCenter" />
+                  </ViewFlipper>
+              </FrameLayout>
+              <LinearLayout android:layout_width="0dp" android:layout_height="wrap_content"
+                  android:layout_weight="1" android:orientation="vertical" android:paddingLeft="6dp">
+                  <LinearLayout android:layout_width="match_parent" android:layout_height="wrap_content"
+                      android:orientation="horizontal" android:gravity="center_vertical">
+                      <ImageView android:layout_width="26dp" android:layout_height="26dp"
+                          android:src="@drawable/widget_fire" android:scaleType="fitCenter" />
+                      <TextView android:id="@+id/w_line1" android:layout_width="wrap_content"
+                          android:layout_height="wrap_content" android:text="0" android:paddingLeft="4dp"
+                          android:textColor="#FFFFFFFF" android:textSize="26sp" android:textStyle="bold" />
+                  </LinearLayout>
+                  <TextView android:id="@+id/w_line2" android:layout_width="match_parent"
+                      android:layout_height="wrap_content" android:text="" android:maxLines="1"
+                      android:textColor="#CCFFFFFF" android:textSize="13sp" />
+                  <TextView android:id="@+id/w_chip" android:layout_width="wrap_content"
+                      android:layout_height="wrap_content" android:layout_marginTop="6dp"
+                      android:paddingLeft="11dp" android:paddingRight="11dp" android:paddingTop="4dp" android:paddingBottom="4dp"
+                      android:background="@drawable/chip_violet" android:maxLines="1"
+                      android:textColor="#FF111111" android:textSize="12sp" android:textStyle="bold" />
+              </LinearLayout>
+          </LinearLayout>
+          XML
+          cat > $R/layout/widget_stats.xml <<'XML'
+          <?xml version="1.0" encoding="utf-8"?>
+          <LinearLayout xmlns:android="http://schemas.android.com/apk/res/android"
+              android:id="@+id/widget_root"
+              android:layout_width="match_parent" android:layout_height="match_parent"
+              android:orientation="horizontal" android:gravity="center_vertical"
+              android:padding="8dp" android:background="@drawable/widget_bg_violet">
+              <ImageView android:id="@+id/w_s_mascot" android:layout_width="68dp" android:layout_height="match_parent"
+                  android:src="@drawable/banana_happy" android:scaleType="fitCenter" />
+              <LinearLayout android:layout_width="0dp" android:layout_height="match_parent"
+                  android:layout_weight="1" android:orientation="vertical" android:paddingLeft="4dp" android:gravity="center_vertical">
+                  <LinearLayout android:layout_width="match_parent" android:layout_height="wrap_content"
+                      android:orientation="horizontal" android:gravity="center_vertical">
+                      <ImageView android:layout_width="24dp" android:layout_height="24dp"
+                          android:src="@drawable/widget_fire" android:scaleType="fitCenter" />
+                      <TextView android:id="@+id/w_s_num" android:layout_width="wrap_content"
+                          android:layout_height="wrap_content" android:text="0" android:paddingLeft="3dp"
+                          android:textColor="#FFFFFFFF" android:textSize="24sp" android:textStyle="bold" />
+                      <TextView android:id="@+id/w_s_sub" android:layout_width="0dp" android:layout_weight="1"
+                          android:layout_height="wrap_content" android:paddingLeft="5dp" android:maxLines="1"
+                          android:textColor="#BBFFFFFF" android:textSize="11sp" />
+                      <TextView android:id="@+id/w_s_chip" android:layout_width="wrap_content"
+                          android:layout_height="wrap_content" android:maxLines="1"
+                          android:paddingLeft="10dp" android:paddingRight="10dp" android:paddingTop="3dp" android:paddingBottom="3dp"
+                          android:background="@drawable/chip_violet"
+                          android:textColor="#FF111111" android:textSize="11sp" android:textStyle="bold" />
+                  </LinearLayout>
+                  <ImageView android:id="@+id/w_s_chart" android:layout_width="match_parent" android:layout_height="0dp"
+                      android:layout_weight="1" android:scaleType="fitXY" android:layout_marginTop="4dp" />
+                  <TextView android:id="@+id/w_s_foot" android:layout_width="match_parent"
+                      android:layout_height="wrap_content" android:maxLines="1"
+                      android:textColor="#AAFFFFFF" android:textSize="10sp" />
+              </LinearLayout>
+          </LinearLayout>
+          XML
+          cat > $R/drawable/bubble.xml <<'XML'
+          <?xml version="1.0" encoding="utf-8"?>
+          <shape xmlns:android="http://schemas.android.com/apk/res/android" android:shape="rectangle">
+              <solid android:color="#FFFFFFFF" />
+              <corners android:topLeftRadius="16dp" android:topRightRadius="16dp" android:bottomRightRadius="16dp" android:bottomLeftRadius="4dp" />
+          </shape>
+          XML
+          cat > $R/layout/widget_level.xml <<'XML'
+          <?xml version="1.0" encoding="utf-8"?>
+          <LinearLayout xmlns:android="http://schemas.android.com/apk/res/android"
+              android:id="@+id/widget_root"
+              android:layout_width="match_parent" android:layout_height="match_parent"
+              android:orientation="horizontal" android:gravity="center_vertical"
+              android:padding="8dp" android:background="@drawable/widget_bg_violet">
+              <ImageView android:id="@+id/w_l_mascot" android:layout_width="72dp" android:layout_height="match_parent"
+                  android:src="@drawable/banana_happy" android:scaleType="fitCenter" />
+              <LinearLayout android:layout_width="0dp" android:layout_height="match_parent"
+                  android:layout_weight="1" android:orientation="vertical" android:paddingLeft="4dp" android:gravity="center_vertical">
+                  <LinearLayout android:layout_width="match_parent" android:layout_height="wrap_content"
+                      android:orientation="horizontal" android:gravity="center_vertical">
+                      <TextView android:id="@+id/w_l_lvl" android:layout_width="wrap_content"
+                          android:layout_height="wrap_content" android:maxLines="1"
+                          android:textColor="#FFFFFFFF" android:textSize="20sp" android:textStyle="bold" />
+                      <TextView android:id="@+id/w_l_rank" android:layout_width="0dp" android:layout_weight="1"
+                          android:layout_height="wrap_content" android:paddingLeft="6dp" android:maxLines="1"
+                          android:textColor="#BBFFFFFF" android:textSize="12sp" />
+                  </LinearLayout>
+                  <ImageView android:id="@+id/w_l_bar" android:layout_width="match_parent" android:layout_height="9dp"
+                      android:layout_marginTop="5dp" android:layout_marginBottom="5dp" android:scaleType="fitXY" />
+                  <LinearLayout android:layout_width="match_parent" android:layout_height="wrap_content"
+                      android:orientation="horizontal" android:gravity="center_vertical">
+                      <TextView android:id="@+id/w_l_xp" android:layout_width="0dp" android:layout_weight="1"
+                          android:layout_height="wrap_content" android:maxLines="1"
+                          android:textColor="#CCFFFFFF" android:textSize="11sp" />
+                      <TextView android:id="@+id/w_l_chip" android:layout_width="wrap_content"
+                          android:layout_height="wrap_content" android:maxLines="1"
+                          android:paddingLeft="10dp" android:paddingRight="10dp" android:paddingTop="3dp" android:paddingBottom="3dp"
+                          android:background="@drawable/chip_violet"
+                          android:textColor="#FF111111" android:textSize="11sp" android:textStyle="bold" />
+                  </LinearLayout>
+              </LinearLayout>
+          </LinearLayout>
+          XML
+          cat > $R/layout/widget_phrase.xml <<'XML'
+          <?xml version="1.0" encoding="utf-8"?>
+          <LinearLayout xmlns:android="http://schemas.android.com/apk/res/android"
+              android:id="@+id/widget_root"
+              android:layout_width="match_parent" android:layout_height="match_parent"
+              android:orientation="horizontal" android:gravity="center_vertical"
+              android:padding="8dp" android:background="@drawable/widget_bg_violet">
+              <ImageView android:id="@+id/w_p_mascot" android:layout_width="84dp" android:layout_height="match_parent"
+                  android:src="@drawable/banana_happy" android:scaleType="fitCenter" />
+              <LinearLayout android:layout_width="0dp" android:layout_height="match_parent"
+                  android:layout_weight="1" android:orientation="vertical" android:paddingLeft="4dp" android:gravity="center_vertical">
+                  <TextView android:id="@+id/w_p_text" android:layout_width="match_parent"
+                      android:layout_height="wrap_content" android:background="@drawable/bubble"
+                      android:paddingLeft="12dp" android:paddingRight="12dp" android:paddingTop="8dp" android:paddingBottom="8dp"
+                      android:maxLines="3" android:ellipsize="end"
+                      android:textColor="#FF14173A" android:textSize="14sp" android:textStyle="bold" />
+                  <LinearLayout android:layout_width="match_parent" android:layout_height="wrap_content"
+                      android:layout_marginTop="6dp" android:orientation="horizontal" android:gravity="center_vertical">
+                      <ImageView android:layout_width="18dp" android:layout_height="18dp"
+                          android:src="@drawable/widget_fire" android:scaleType="fitCenter" />
+                      <TextView android:id="@+id/w_p_streak" android:layout_width="0dp" android:layout_weight="1"
+                          android:layout_height="wrap_content" android:paddingLeft="4dp" android:maxLines="1"
+                          android:textColor="#CCFFFFFF" android:textSize="11sp" />
+                      <TextView android:id="@+id/w_p_chip" android:layout_width="wrap_content"
+                          android:layout_height="wrap_content" android:maxLines="1"
+                          android:paddingLeft="11dp" android:paddingRight="11dp" android:paddingTop="3dp" android:paddingBottom="3dp"
+                          android:background="@drawable/chip_violet"
+                          android:textColor="#FF111111" android:textSize="11sp" android:textStyle="bold" />
+                  </LinearLayout>
+              </LinearLayout>
+          </LinearLayout>
+          XML
+          cat > $R/xml/widget_kartochki_info.xml <<'XML'
+          <?xml version="1.0" encoding="utf-8"?>
+          <appwidget-provider xmlns:android="http://schemas.android.com/apk/res/android"
+              android:minWidth="180dp" android:minHeight="100dp"
+              android:minResizeWidth="150dp" android:minResizeHeight="70dp"
+              android:targetCellWidth="3" android:targetCellHeight="2"
+              android:updatePeriodMillis="1800000"
+              android:initialLayout="@layout/widget_kartochki"
+              android:previewImage="@drawable/preview_streak"
+              android:resizeMode="horizontal|vertical"
+              android:widgetCategory="home_screen" />
+          XML
+          cat > $R/xml/widget_stats_info.xml <<'XML'
+          <?xml version="1.0" encoding="utf-8"?>
+          <appwidget-provider xmlns:android="http://schemas.android.com/apk/res/android"
+              android:minWidth="250dp" android:minHeight="110dp"
+              android:minResizeWidth="200dp" android:minResizeHeight="90dp"
+              android:targetCellWidth="4" android:targetCellHeight="2"
+              android:updatePeriodMillis="1800000"
+              android:initialLayout="@layout/widget_stats"
+              android:previewImage="@drawable/preview_stats"
+              android:resizeMode="horizontal|vertical"
+              android:widgetCategory="home_screen" />
+          XML
+          cat > $R/xml/widget_level_info.xml <<'XML'
+          <?xml version="1.0" encoding="utf-8"?>
+          <appwidget-provider xmlns:android="http://schemas.android.com/apk/res/android"
+              android:minWidth="250dp" android:minHeight="100dp"
+              android:minResizeWidth="200dp" android:minResizeHeight="70dp"
+              android:targetCellWidth="4" android:targetCellHeight="2"
+              android:updatePeriodMillis="1800000"
+              android:initialLayout="@layout/widget_level"
+              android:previewImage="@drawable/preview_level"
+              android:resizeMode="horizontal|vertical"
+              android:widgetCategory="home_screen" />
+          XML
+          cat > $R/xml/widget_phrase_info.xml <<'XML'
+          <?xml version="1.0" encoding="utf-8"?>
+          <appwidget-provider xmlns:android="http://schemas.android.com/apk/res/android"
+              android:minWidth="250dp" android:minHeight="100dp"
+              android:minResizeWidth="200dp" android:minResizeHeight="70dp"
+              android:targetCellWidth="4" android:targetCellHeight="2"
+              android:updatePeriodMillis="1800000"
+              android:initialLayout="@layout/widget_phrase"
+              android:previewImage="@drawable/preview_phrase"
+              android:resizeMode="horizontal|vertical"
+              android:widgetCategory="home_screen" />
+          XML
+          cat > $D/KartWidget.java <<'JAVA'
+          package com.kartochki.app;
+
+          import android.app.PendingIntent;
+          import android.appwidget.AppWidgetManager;
+          import android.appwidget.AppWidgetProvider;
+          import android.content.ComponentName;
+          import android.content.Context;
+          import android.content.Intent;
+          import android.content.SharedPreferences;
+          import android.view.View;
+          import android.widget.RemoteViews;
+          import java.text.SimpleDateFormat;
+          import java.util.Calendar;
+          import java.util.Date;
+          import java.util.Locale;
+
+          public class KartWidget extends AppWidgetProvider {
+              static final String[][] PAL = {
+                  {"violet", "#9b8cff"}, {"forest", "#4fd1a5"}, {"rose", "#ff8fc0"},
+                  {"ocean", "#5cc8ff"}, {"sunset", "#ffa45c"}, {"mono", "#ffffff"}};
+
+              static int accent(String pal) {
+                  for (String[] p : PAL) if (p[0].equals(pal)) return android.graphics.Color.parseColor(p[1]);
+                  return android.graphics.Color.parseColor("#9b8cff");
+              }
+              static android.graphics.Bitmap mascot(Context c, String name) {
+                  try {
+                      java.io.File f = new java.io.File(c.getFilesDir(), "mascot_" + name + ".png");
+                      if (f.exists()) return android.graphics.BitmapFactory.decodeFile(f.getAbsolutePath());
+                  } catch (Throwable e) { }
+                  return null;
+              }
+              static void putMascot(Context c, RemoteViews v, int viewId, String name, String fallback) {
+                  android.graphics.Bitmap b = mascot(c, name);
+                  if (b != null) v.setImageViewBitmap(viewId, b);
+                  else v.setImageViewResource(viewId, res(c, fallback, "drawable"));
+              }
+              static int res(Context c, String name, String type) {
+                  return c.getResources().getIdentifier(name, type, c.getPackageName());
+              }
+              /* серия под угрозой: серия есть, сегодня ещё не засчитана, уже вечер */
+              static boolean isSad(SharedPreferences sp) {
+                  int streak = 0;
+                  try { streak = Integer.parseInt(sp.getString("num", "0")); } catch (Exception e) {}
+                  String today = new SimpleDateFormat("yyyy-MM-dd", Locale.US).format(new Date());
+                  boolean done = today.equals(sp.getString("doneDay", ""));
+                  return streak > 0 && !done && Calendar.getInstance().get(Calendar.HOUR_OF_DAY) >= 17;
+              }
+              static PendingIntent openApp(Context c) {
+                  Intent i = new Intent(c, MainActivity.class);
+                  i.setFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_CLEAR_TOP);
+                  return PendingIntent.getActivity(c, 0, i, PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE);
+              }
+              static void render(Context c, AppWidgetManager m, int[] ids) {
+                  SharedPreferences sp = c.getSharedPreferences("kart_widget", Context.MODE_PRIVATE);
+                  String pal = sp.getString("pal", "violet");
+                  boolean sad = isSad(sp);
+                  for (int id : ids) {
+                      RemoteViews v = new RemoteViews(c.getPackageName(), R.layout.widget_kartochki);
+                      int bg = res(c, "widget_bg_" + pal, "drawable"), chip = res(c, "chip_" + pal, "drawable");
+                      if (bg != 0) v.setInt(R.id.widget_root, "setBackgroundResource", bg);
+                      if (chip != 0) v.setInt(R.id.w_chip, "setBackgroundResource", chip);
+                      putMascot(c, v, R.id.w_happy, "happy", "banana_happy");
+                      putMascot(c, v, R.id.w_sad1, "sad1", "banana_sad1");
+                      putMascot(c, v, R.id.w_sad2, "sad2", "banana_sad2");
+                      v.setViewVisibility(R.id.w_happy, sad ? View.GONE : View.VISIBLE);
+                      v.setViewVisibility(R.id.w_sad, sad ? View.VISIBLE : View.GONE);
+                      v.setTextViewText(R.id.w_line1, sp.getString("num", "0"));
+                      v.setTextViewText(R.id.w_line2, sp.getString(sad ? "sub_sad" : "sub_ok", ""));
+                      v.setTextViewText(R.id.w_chip, sp.getString(sad ? "chip_sad" : "chip_ok", ""));
+                      v.setOnClickPendingIntent(R.id.widget_root, openApp(c));
+                      m.updateAppWidget(id, v);
+                  }
+              }
+              @Override
+              public void onUpdate(Context c, AppWidgetManager m, int[] ids) { render(c, m, ids); }
+              static void refreshAll(Context c) {
+                  AppWidgetManager m = AppWidgetManager.getInstance(c);
+                  int[] ids = m.getAppWidgetIds(new ComponentName(c, KartWidget.class));
+                  if (ids != null && ids.length > 0) render(c, m, ids);
+              }
+          }
+          JAVA
+          cat > $D/KartStatsWidget.java <<'JAVA'
+          package com.kartochki.app;
+
+          import android.appwidget.AppWidgetManager;
+          import android.appwidget.AppWidgetProvider;
+          import android.content.ComponentName;
+          import android.content.Context;
+          import android.content.SharedPreferences;
+          import android.graphics.Bitmap;
+          import android.graphics.Canvas;
+          import android.graphics.DashPathEffect;
+          import android.graphics.Paint;
+          import android.graphics.RectF;
+          import android.os.Bundle;
+          import android.widget.RemoteViews;
+
+          public class KartStatsWidget extends AppWidgetProvider {
+              static Bitmap chart(Context c, SharedPreferences sp, int wPx, int hPx, int acc) {
+                  Bitmap b = Bitmap.createBitmap(Math.max(wPx, 60), Math.max(hPx, 30), Bitmap.Config.ARGB_8888);
+                  Canvas cv = new Canvas(b);
+                  float d = c.getResources().getDisplayMetrics().density;
+                  String[] vs = sp.getString("week", "0,0,0,0,0,0,0").split(",");
+                  String[] ls = sp.getString("wl", ",,,,,,").split(",", -1);
+                  int n = vs.length;
+                  float goal = 20;
+                  try { goal = Float.parseFloat(sp.getString("goal", "20")); } catch (Exception e) {}
+                  float mx = Math.max(goal, 1);
+                  float[] val = new float[n];
+                  for (int i = 0; i < n; i++) {
+                      try { val[i] = Float.parseFloat(vs[i]); } catch (Exception e) { val[i] = 0; }
+                      mx = Math.max(mx, val[i]);
+                  }
+                  float lab = 12 * d, W = b.getWidth(), H = b.getHeight(), top = 2 * d, base = H - lab - 2 * d;
+                  float slot = W / n, bw = slot * 0.56f, ch = base - top;
+                  Paint p = new Paint(Paint.ANTI_ALIAS_FLAG);
+                  p.setStyle(Paint.Style.STROKE);
+                  p.setStrokeWidth(1.2f * d);
+                  p.setColor((acc & 0x00FFFFFF) | 0x8C000000);
+                  p.setPathEffect(new DashPathEffect(new float[]{4 * d, 3 * d}, 0));
+                  float gy = base - goal / mx * ch;
+                  cv.drawLine(0, gy, W, gy, p);
+                  p.setPathEffect(null);
+                  p.setStyle(Paint.Style.FILL);
+                  Paint t = new Paint(Paint.ANTI_ALIAS_FLAG);
+                  t.setColor(0xB3FFFFFF);
+                  t.setTextSize(9 * d);
+                  t.setTextAlign(Paint.Align.CENTER);
+                  for (int i = 0; i < n; i++) {
+                      float x = i * slot + slot / 2, h = Math.max(3 * d, val[i] / mx * ch);
+                      p.setColor(i == n - 1 ? acc : ((acc & 0x00FFFFFF) | 0x80000000));
+                      cv.drawRoundRect(new RectF(x - bw / 2, base - h, x + bw / 2, base), 3 * d, 3 * d, p);
+                      if (i < ls.length) cv.drawText(ls[i], x, H - 2 * d, t);
+                  }
+                  return b;
+              }
+              static void render(Context c, AppWidgetManager m, int[] ids) {
+                  SharedPreferences sp = c.getSharedPreferences("kart_widget", Context.MODE_PRIVATE);
+                  String pal = sp.getString("pal", "violet");
+                  boolean sad = KartWidget.isSad(sp);
+                  int acc = KartWidget.accent(pal);
+                  float d = c.getResources().getDisplayMetrics().density;
+                  for (int id : ids) {
+                      RemoteViews v = new RemoteViews(c.getPackageName(), R.layout.widget_stats);
+                      int bg = KartWidget.res(c, "widget_bg_" + pal, "drawable"), chip = KartWidget.res(c, "chip_" + pal, "drawable");
+                      if (bg != 0) v.setInt(R.id.widget_root, "setBackgroundResource", bg);
+                      if (chip != 0) v.setInt(R.id.w_s_chip, "setBackgroundResource", chip);
+                      KartWidget.putMascot(c, v, R.id.w_s_mascot, sad ? "sad1" : "happy", sad ? "banana_sad1" : "banana_happy");
+                      v.setTextViewText(R.id.w_s_num, sp.getString("num", "0"));
+                      v.setTextViewText(R.id.w_s_sub, sp.getString("s_sub", ""));
+                      v.setTextViewText(R.id.w_s_chip, sp.getString("s_chip", ""));
+                      v.setTextViewText(R.id.w_s_foot, sp.getString("s_foot", ""));
+                      Bundle o = m.getAppWidgetOptions(id);
+                      float wd = o != null ? o.getInt(AppWidgetManager.OPTION_APPWIDGET_MIN_WIDTH, 250) : 250;
+                      float hd = o != null ? o.getInt(AppWidgetManager.OPTION_APPWIDGET_MIN_HEIGHT, 110) : 110;
+                      int cw = (int) (Math.max(120, wd - 16 - 68 - 4) * d), chh = (int) (Math.max(34, hd - 16 - 24 - 16 - 6) * d);
+                      v.setImageViewBitmap(R.id.w_s_chart, chart(c, sp, cw, chh, acc));
+                      v.setOnClickPendingIntent(R.id.widget_root, KartWidget.openApp(c));
+                      m.updateAppWidget(id, v);
+                  }
+              }
+              @Override
+              public void onUpdate(Context c, AppWidgetManager m, int[] ids) { render(c, m, ids); }
+              @Override
+              public void onAppWidgetOptionsChanged(Context c, AppWidgetManager m, int id, Bundle o) { render(c, m, new int[]{id}); }
+              static void refreshAll(Context c) {
+                  AppWidgetManager m = AppWidgetManager.getInstance(c);
+                  int[] ids = m.getAppWidgetIds(new ComponentName(c, KartStatsWidget.class));
+                  if (ids != null && ids.length > 0) render(c, m, ids);
+              }
+          }
+          JAVA
+          cat > $D/KartLevelWidget.java <<'JAVA'
+          package com.kartochki.app;
+
+          import android.appwidget.AppWidgetManager;
+          import android.appwidget.AppWidgetProvider;
+          import android.content.ComponentName;
+          import android.content.Context;
+          import android.content.SharedPreferences;
+          import android.graphics.Bitmap;
+          import android.graphics.Canvas;
+          import android.graphics.Paint;
+          import android.graphics.RectF;
+          import android.os.Bundle;
+          import android.widget.RemoteViews;
+
+          public class KartLevelWidget extends AppWidgetProvider {
+              static Bitmap bar(Context c, int pct, int acc, int wPx) {
+                  float d = c.getResources().getDisplayMetrics().density;
+                  int h = (int) (9 * d);
+                  Bitmap b = Bitmap.createBitmap(Math.max(wPx, 80), h, Bitmap.Config.ARGB_8888);
+                  Canvas cv = new Canvas(b);
+                  Paint p = new Paint(Paint.ANTI_ALIAS_FLAG);
+                  p.setColor(0x33FFFFFF);
+                  cv.drawRoundRect(new RectF(0, 0, b.getWidth(), h), h / 2f, h / 2f, p);
+                  p.setColor(acc);
+                  float w = Math.max(h, b.getWidth() * Math.max(0, Math.min(100, pct)) / 100f);
+                  cv.drawRoundRect(new RectF(0, 0, w, h), h / 2f, h / 2f, p);
+                  return b;
+              }
+              static void render(Context c, AppWidgetManager m, int[] ids) {
+                  SharedPreferences sp = c.getSharedPreferences("kart_widget", Context.MODE_PRIVATE);
+                  String pal = sp.getString("pal", "violet");
+                  boolean sad = KartWidget.isSad(sp);
+                  int acc = KartWidget.accent(pal), pct = 0;
+                  try { pct = Integer.parseInt(sp.getString("lvl_pct", "0")); } catch (Exception e) {}
+                  float d = c.getResources().getDisplayMetrics().density;
+                  for (int id : ids) {
+                      RemoteViews v = new RemoteViews(c.getPackageName(), R.layout.widget_level);
+                      int bg = KartWidget.res(c, "widget_bg_" + pal, "drawable"), chip = KartWidget.res(c, "chip_" + pal, "drawable");
+                      if (bg != 0) v.setInt(R.id.widget_root, "setBackgroundResource", bg);
+                      if (chip != 0) v.setInt(R.id.w_l_chip, "setBackgroundResource", chip);
+                      KartWidget.putMascot(c, v, R.id.w_l_mascot, sad ? "sad1" : "happy", sad ? "banana_sad1" : "banana_happy");
+                      v.setTextViewText(R.id.w_l_lvl, sp.getString("lvl_t", ""));
+                      v.setTextViewText(R.id.w_l_rank, sp.getString("lvl_rank", ""));
+                      v.setTextViewText(R.id.w_l_xp, sp.getString("lvl_xp", ""));
+                      v.setTextViewText(R.id.w_l_chip, sp.getString("lvl_chip", ""));
+                      Bundle o = m.getAppWidgetOptions(id);
+                      float wd = o != null ? o.getInt(AppWidgetManager.OPTION_APPWIDGET_MIN_WIDTH, 250) : 250;
+                      v.setImageViewBitmap(R.id.w_l_bar, bar(c, pct, acc, (int) (Math.max(100, wd - 16 - 76 - 4) * d)));
+                      v.setOnClickPendingIntent(R.id.widget_root, KartWidget.openApp(c));
+                      m.updateAppWidget(id, v);
+                  }
+              }
+              @Override
+              public void onUpdate(Context c, AppWidgetManager m, int[] ids) { render(c, m, ids); }
+              @Override
+              public void onAppWidgetOptionsChanged(Context c, AppWidgetManager m, int id, Bundle o) { render(c, m, new int[]{id}); }
+              static void refreshAll(Context c) {
+                  AppWidgetManager m = AppWidgetManager.getInstance(c);
+                  int[] ids = m.getAppWidgetIds(new ComponentName(c, KartLevelWidget.class));
+                  if (ids != null && ids.length > 0) render(c, m, ids);
+              }
+          }
+          JAVA
+          cat > $D/KartPhraseWidget.java <<'JAVA'
+          package com.kartochki.app;
+
+          import android.appwidget.AppWidgetManager;
+          import android.appwidget.AppWidgetProvider;
+          import android.content.ComponentName;
+          import android.content.Context;
+          import android.content.SharedPreferences;
+          import android.widget.RemoteViews;
+
+          public class KartPhraseWidget extends AppWidgetProvider {
+              static void render(Context c, AppWidgetManager m, int[] ids) {
+                  SharedPreferences sp = c.getSharedPreferences("kart_widget", Context.MODE_PRIVATE);
+                  String pal = sp.getString("pal", "violet");
+                  boolean sad = KartWidget.isSad(sp);
+                  for (int id : ids) {
+                      RemoteViews v = new RemoteViews(c.getPackageName(), R.layout.widget_phrase);
+                      int bg = KartWidget.res(c, "widget_bg_" + pal, "drawable"), chip = KartWidget.res(c, "chip_" + pal, "drawable");
+                      if (bg != 0) v.setInt(R.id.widget_root, "setBackgroundResource", bg);
+                      if (chip != 0) v.setInt(R.id.w_p_chip, "setBackgroundResource", chip);
+                      KartWidget.putMascot(c, v, R.id.w_p_mascot, sad ? "sad1" : "happy", sad ? "banana_sad1" : "banana_happy");
+                      v.setTextViewText(R.id.w_p_text, sp.getString("ph_text", ""));
+                      v.setTextViewText(R.id.w_p_streak, sp.getString("ph_streak", ""));
+                      v.setTextViewText(R.id.w_p_chip, sp.getString("ph_chip", ""));
+                      v.setOnClickPendingIntent(R.id.widget_root, KartWidget.openApp(c));
+                      m.updateAppWidget(id, v);
+                  }
+              }
+              @Override
+              public void onUpdate(Context c, AppWidgetManager m, int[] ids) { render(c, m, ids); }
+              static void refreshAll(Context c) {
+                  AppWidgetManager m = AppWidgetManager.getInstance(c);
+                  int[] ids = m.getAppWidgetIds(new ComponentName(c, KartPhraseWidget.class));
+                  if (ids != null && ids.length > 0) render(c, m, ids);
+              }
+          }
+          JAVA
+          cat > $D/WidgetPlugin.java <<'JAVA'
+          package com.kartochki.app;
+
+          import android.content.Context;
+          import android.content.SharedPreferences;
+          import com.getcapacitor.JSObject;
+          import com.getcapacitor.Plugin;
+          import com.getcapacitor.PluginCall;
+          import com.getcapacitor.PluginMethod;
+          import com.getcapacitor.annotation.CapacitorPlugin;
+          import java.util.Iterator;
+
+          @CapacitorPlugin(name = "AppWidget")
+          public class WidgetPlugin extends Plugin {
+              @PluginMethod
+              public void update(PluginCall call) {
+                  Context c = getContext();
+                  SharedPreferences.Editor e = c.getSharedPreferences("kart_widget", Context.MODE_PRIVATE).edit();
+                  JSObject d = call.getObject("d");
+                  if (d != null) {
+                      Iterator<String> it = d.keys();
+                      while (it.hasNext()) {
+                          String k = it.next();
+                          e.putString(k, String.valueOf(d.opt(k)));
+                      }
+                  }
+                  e.apply();
+                  KartWidget.refreshAll(c);
+                  KartStatsWidget.refreshAll(c);
+                  KartLevelWidget.refreshAll(c);
+                  KartPhraseWidget.refreshAll(c);
+                  call.resolve(new JSObject());
+              }
+
+              @PluginMethod
+              public void setMascot(PluginCall call) {
+                  Context c = getContext();
+                  String[] names = {"happy", "sad1", "sad2"};
+                  for (String n : names) {
+                      String s = call.getString(n);
+                      if (s == null || s.length() < 100) continue;
+                      try {
+                          byte[] b = android.util.Base64.decode(s, android.util.Base64.DEFAULT);
+                          java.io.FileOutputStream o = new java.io.FileOutputStream(new java.io.File(c.getFilesDir(), "mascot_" + n + ".png"));
+                          o.write(b);
+                          o.close();
+                      } catch (Exception e) { }
+                  }
+                  KartWidget.refreshAll(c);
+                  KartStatsWidget.refreshAll(c);
+                  KartLevelWidget.refreshAll(c);
+                  KartPhraseWidget.refreshAll(c);
+                  call.resolve(new JSObject());
+              }
+          }
+          JAVA
+          cat > $D/BackupPlugin.java <<'JAVA'
+          package com.kartochki.app;
+
+          import android.content.ContentValues;
+          import android.content.Context;
+          import android.content.Intent;
+          import android.net.Uri;
+          import android.os.Build;
+          import android.os.Environment;
+          import android.provider.MediaStore;
+          import com.getcapacitor.JSObject;
+          import com.getcapacitor.Plugin;
+          import com.getcapacitor.PluginCall;
+          import com.getcapacitor.PluginMethod;
+          import com.getcapacitor.annotation.CapacitorPlugin;
+          import java.io.File;
+          import java.io.FileOutputStream;
+          import java.io.OutputStream;
+
+          @CapacitorPlugin(name = "AppBackup")
+          public class BackupPlugin extends Plugin {
+              @PluginMethod
+              public void save(PluginCall call) {
+                  String name = call.getString("name", "kartochki-backup.json");
+                  String data = call.getString("data", "");
+                  Context c = getContext();
+                  try {
+                      JSObject r = new JSObject();
+                      if (Build.VERSION.SDK_INT >= 29) {
+                          ContentValues v = new ContentValues();
+                          v.put(MediaStore.MediaColumns.DISPLAY_NAME, name);
+                          v.put(MediaStore.MediaColumns.MIME_TYPE, "application/json");
+                          v.put(MediaStore.MediaColumns.RELATIVE_PATH, Environment.DIRECTORY_DOWNLOADS);
+                          Uri u = c.getContentResolver().insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, v);
+                          if (u == null) { call.reject("insert failed"); return; }
+                          OutputStream o = c.getContentResolver().openOutputStream(u);
+                          o.write(data.getBytes("UTF-8"));
+                          o.close();
+                          r.put("uri", u.toString());
+                          r.put("path", "Download/" + name);
+                      } else {
+                          File dir = c.getExternalFilesDir(null);
+                          File f = new File(dir, name);
+                          FileOutputStream o = new FileOutputStream(f);
+                          o.write(data.getBytes("UTF-8"));
+                          o.close();
+                          r.put("uri", Uri.fromFile(f).toString());
+                          r.put("path", f.getAbsolutePath());
+                      }
+                      call.resolve(r);
+                  } catch (Exception e) {
+                      call.reject(String.valueOf(e.getMessage()));
+                  }
+              }
+
+              @PluginMethod
+              public void open(PluginCall call) {
+                  try {
+                      Intent i = new Intent(Intent.ACTION_VIEW);
+                      i.setDataAndType(Uri.parse(call.getString("uri", "")), "application/json");
+                      i.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION | Intent.FLAG_ACTIVITY_NEW_TASK);
+                      getContext().startActivity(i);
+                      call.resolve(new JSObject());
+                  } catch (Exception e) {
+                      try {
+                          Intent d = new Intent("android.intent.action.VIEW_DOWNLOADS");
+                          d.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+                          getContext().startActivity(d);
+                          call.resolve(new JSObject());
+                      } catch (Exception e2) {
+                          call.reject(String.valueOf(e2.getMessage()));
+                      }
+                  }
+              }
+          }
+          JAVA
+          python3 - <<'PY'
+          p = 'android/app/src/main/AndroidManifest.xml'
+          s = open(p, encoding='utf-8').read()
+          rec = (
+              '\n <receiver android:name=".KartWidget" android:exported="true" android:label="Бананчик: серия">\n'
+              ' <intent-filter>\n'
+              ' <action android:name="android.appwidget.action.APPWIDGET_UPDATE" />\n'
+              ' </intent-filter>\n'
+              ' <meta-data android:name="android.appwidget.provider"'
+              ' android:resource="@xml/widget_kartochki_info" />\n'
+              ' </receiver>\n'
+              ' <receiver android:name=".KartStatsWidget" android:exported="true" android:label="Бананчик: статистика">\n'
+              ' <intent-filter>\n'
+              ' <action android:name="android.appwidget.action.APPWIDGET_UPDATE" />\n'
+              ' </intent-filter>\n'
+              ' <meta-data android:name="android.appwidget.provider"'
+              ' android:resource="@xml/widget_stats_info" />\n'
+              ' </receiver>\n'
+              ' <receiver android:name=".KartLevelWidget" android:exported="true" android:label="Бананчик: уровень">\n'
+              ' <intent-filter>\n'
+              ' <action android:name="android.appwidget.action.APPWIDGET_UPDATE" />\n'
+              ' </intent-filter>\n'
+              ' <meta-data android:name="android.appwidget.provider"'
+              ' android:resource="@xml/widget_level_info" />\n'
+              ' </receiver>\n'
+              ' <receiver android:name=".KartPhraseWidget" android:exported="true" android:label="Бананчик: фраза">\n'
+              ' <intent-filter>\n'
+              ' <action android:name="android.appwidget.action.APPWIDGET_UPDATE" />\n'
+              ' </intent-filter>\n'
+              ' <meta-data android:name="android.appwidget.provider"'
+              ' android:resource="@xml/widget_phrase_info" />\n'
+              ' </receiver>')
+          assert s.count('</application>') == 1
+          s = s.replace('</application>', rec + '\n </application>')
+          open(p, 'w', encoding='utf-8').write(s)
+          PY
+          grep -n "receiver" android/app/src/main/AndroidManifest.xml
+
+      - name: Sync web files
+        run: npx cap sync android
+
+      - name: Use the same signing key every time (so updates install over old versions)
+        run: |
+          test -f debug.keystore
+          mkdir -p ~/.android
+          cp debug.keystore ~/.android/debug.keystore
+          keytool -list -keystore ~/.android/debug.keystore -storepass android -alias androiddebugkey | head -3
+
+      - name: Build debug APK
+        run: |
+          cd android
+          chmod +x gradlew
+          ./gradlew assembleDebug
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: kartochki-apk
+          path: android/app/build/outputs/apk/debug/app-debug.apk 
