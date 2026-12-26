@@ -28,7 +28,11 @@ jobs:
       - name: Prepare files
         run: |
           mkdir -p www
-          [ -f index.html ] && cp index.html www/index.html || true
+          if [ -f index.html.gz ]; then
+            gunzip -c index.html.gz > www/index.html   # сжатый файл главнее: его легче загрузить с телефона
+          else
+            cp index.html www/index.html
+          fi
           ls -R www
           ls icon-*.png
 
