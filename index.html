@@ -10531,7 +10531,7 @@ const _r=render;render=function(){_r();try{
       if(D.rev&&f&&bk){const sm=f.querySelector('small').outerHTML,sa=bk.querySelector('small').outerHTML,sp=f.querySelector('.spk');
         f.innerHTML=sm+esc(x.b)+`<em>${t('tapSee')}</em>`;bk.innerHTML=sa+(x.p?`<div class="zh">${esc(x.f)}</div><div class="py">${esc(x.p)}</div>`:esc(x.f))+(sp?sp.outerHTML:'')}}}
 }catch(e){}};
-const css=document.createElement('style');css.textContent=`#bgx,#fxl{position:fixed;inset:0;z-index:-1;pointer-events:none;overflow:hidden}
+const css=document.createElement('style');css.textContent=`#bgx,#fxl{position:fixed;inset:0;z-index:-1;pointer-events:none;overflow:hidden} html body{background:transparent}
 #fxl{--sz:18px;--dur:13s}.fxp{position:absolute;top:-10vh;left:0;width:calc(var(--sz)*var(--r));height:calc(var(--sz)*var(--r));will-change:transform;backface-visibility:hidden;animation:fxF linear infinite;animation-duration:calc(var(--dur)*var(--q));animation-delay:calc(var(--dur)*var(--q)*var(--o)*-1)}.fxp svg{width:100%;height:100%;display:block}
 #fxl[data-m=winter] .fxp{animation-name:fxS}#fxl[data-m=summer] .fxp{animation-name:fxU;top:auto;bottom:-10vh}
 @keyframes fxF{0%{transform:translate3d(0,-5vh,0) rotate(0)}50%{transform:translate3d(30px,55vh,0) rotate(180deg)}100%{transform:translate3d(-10px,112vh,0) rotate(360deg)}}
@@ -16357,7 +16357,8 @@ if(view==='home'&&D.onb&&!document.querySelector('.wqcard'))render();
 /* ===== анимации (fx): только transform/opacity, разовые; на слабых телефонах и при «уменьшить движение» выключаются ===== */
 (function(){
   const KEY='fcFx2',get=()=>{try{return localStorage.getItem(KEY)}catch(e){return null}},put=v=>{try{localStorage.setItem(KEY,v)}catch(e){}};
-  const weak=(navigator.deviceMemory||8)<=3||(navigator.hardwareConcurrency||8)<=4;
+  /* iPhone/Safari не сообщает память и называет 4 ядра даже на мощных телефонах: по ядрам его не судим */
+  const weak=!!navigator.deviceMemory&&(navigator.deviceMemory<=3||(navigator.hardwareConcurrency||8)<=4);
   const rm=()=>{try{return matchMedia('(prefers-reduced-motion:reduce)').matches}catch(e){return false}};
   /* три уровня: full — всё, lite — урезанные (слабые телефоны), off — без анимаций */
   const mode=()=>{if(!Element.prototype.animate)return 'off';const v=get();if(v)return v;return weak?'lite':'full'};
