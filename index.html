@@ -17420,7 +17420,7 @@ function back(){close()}
 function show(i){
   if(!st)return;st.i=Math.max(0,Math.min(st.s.length-1,i));st.t=0;const [a,b,h]=st.s[st.i],el=st.el;
   el.style.background=`linear-gradient(165deg,${a},${b})`;
-  el.querySelectorAll('.rcseg i').forEach((x,k)=>x.style.transform=`scaleX(${k<st.i?1:0})`);
+  el.querySelectorAll('.rcseg i').forEach((x,k)=>x.style.transform=`scaleX(${k<st.i||st.i===st.s.length-1?1:0})`);
   const body=el.querySelector('.rcbody');body.innerHTML=h;body.classList.remove('in');void body.offsetWidth;body.classList.add('in');
   if(!still())body.querySelectorAll('.rcn').forEach(n=>{const v=+n.dataset.v,t0=performance.now();n.textContent=0;const f=now=>{if(!n.isConnected)return;const k=Math.min(1,(now-t0)/900);n.textContent=Math.round(v*(1-Math.pow(1-k,3)));if(k<1)requestAnimationFrame(f)};requestAnimationFrame(f)});
   if(st.i===st.s.length-1){try{sfx('goal')}catch(e){}confetti()}else try{sfx('flip')}catch(e){}

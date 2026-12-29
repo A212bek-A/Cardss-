@@ -887,6 +887,62 @@ public class BackupPlugin extends Plugin {
         }
     }
 
+    // Картинка «Поделиться»: кладём в галерею (Pictures/Kartochki) и открываем меню отправки
+    @PluginMethod
+    public void shareImage(PluginCall call) {
+        String name = call.getString("name", "kartochki.png");
+        String data = call.getString("data", "");
+        Context c = getContext();
+        try {
+            byte[] bytes = android.util.Base64.decode(data, android.util.Base64.DEFAULT);
+            Uri u;
+            String path;
+            if (Build.VERSION.SDK_INT >= 29) {
+                ContentValues v = new ContentValues();
+                v.put(MediaStore.MediaColumns.DISPLAY_NAME, name);
+                v.put(MediaStore.MediaColumns.MIME_TYPE, "image/png");
+                v.put(MediaStore.MediaColumns.RELATIVE_PATH, Environment.DIRECTORY_PICTURES + "/Kartochki");
+                u = c.getContentResolver().insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, v);
+                if (u == null) { call.reject("insert failed"); return; }
+                OutputStream o = c.getContentResolver().openOutputStream(u);
+                o.write(bytes);
+                o.close();
+                path = "Pictures/Kartochki/" + name;
+            } else {
+                File f = new File(c.getCacheDir(), name);
+                FileOutputStream o = new FileOutputStream(f);
+                o.write(bytes);
+                o.close();
+                u = androidx.core.content.FileProvider.getUriForFile(c, c.getPackageName() + ".fileprovider", f);
+                path = f.getAbsolutePath();
+            }
+            boolean shared = false;
+            if (call.getBoolean("share", true)) {
+                try {
+                    Intent s = new Intent(Intent.ACTION_SEND);
+                    s.setType("image/png");
+                    s.putExtra(Intent.EXTRA_STREAM, u);
+                    s.putExtra(Intent.EXTRA_TEXT, call.getString("text", ""));
+                    s.setClipData(android.content.ClipData.newRawUri("", u));
+                    s.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
+                    Intent ch = Intent.createChooser(s, null);
+                    ch.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_GRANT_READ_URI_PERMISSION);
+                    c.startActivity(ch);
+                    shared = true;
+                } catch (Exception e) {
+                    shared = false;
+                }
+            }
+            JSObject r = new JSObject();
+            r.put("uri", u.toString());
+            r.put("path", path);
+            r.put("shared", shared);
+            call.resolve(r);
+        } catch (Exception e) {
+            call.reject(String.valueOf(e.getMessage()));
+        }
+    }
+
     @PluginMethod
     public void open(PluginCall call) {
         try {
