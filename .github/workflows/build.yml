@@ -47,7 +47,7 @@ jobs:
       - name: Set app version (each build is newer than the previous one)
         run: |
           G=android/app/build.gradle
-          VN="1.0.2"   # номер версии, который видно в "О приложении"
+          VN="1.0.3"   # номер версии, который видно в "О приложении"
           sed -i "s/versionCode [0-9]\+/versionCode ${{ github.run_number }}/; s/versionName \"[^\"]*\"/versionName \"$VN\"/" $G
           grep -n "versionCode\|versionName" $G
 
@@ -69,7 +69,7 @@ jobs:
       - name: Add notification permissions
         run: |
           MANIFEST=android/app/src/main/AndroidManifest.xml
-          sed -i 's#<application#<uses-permission android:name="android.permission.POST_NOTIFICATIONS" />\n <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED" />\n <application#' "$MANIFEST"
+          sed -i 's#<application#<uses-permission android:name="android.permission.POST_NOTIFICATIONS" />\n <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED" />\n  <uses-permission android:name="android.permission.ACCESS_COARSE_LOCATION" />\n  <uses-permission android:name="android.permission.ACCESS_FINE_LOCATION" />\n <application#' "$MANIFEST"
           grep -n "uses-permission" "$MANIFEST"
 
       - name: Add notification icon (white card-stack silhouette for the status bar)
@@ -172,6 +172,8 @@ jobs:
                       getWindow().setNavigationBarColor(0xFF0E1226);
                       getWindow().setStatusBarColor(0xFF0E1226);
                       getBridge().getWebView().setOverScrollMode(android.view.View.OVER_SCROLL_NEVER);
+                      float fs = getResources().getConfiguration().fontScale;
+                      getBridge().getWebView().getSettings().setTextZoom(Math.round(100 * Math.min(fs, 1.1f)));
                   } catch (Exception e) { }
               }
           }
